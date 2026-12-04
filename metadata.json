@@ -1,0 +1,6 @@
+{
+  "name": "CampusPulse — BIET College Event Management Platform",
+  "description": "Centralized college event management, online registration, QR ticketing, certificates, live leaderboards, and analytics platform for Bapuji Institute of Engineering and Technology (BIET), Davangere.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
