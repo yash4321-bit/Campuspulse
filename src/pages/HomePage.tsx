@@ -1,6 +1,7 @@
 import { ArrowRight, Calendar, CreditCard, MapPin, Ticket, Trophy, Users } from 'lucide-react';
 import { motion } from 'motion/react';
 import { EventVisual } from '../components/EventVisual.tsx';
+import { StarRatingDisplay } from '../components/StarRating.tsx';
 import type { AppPage, CampusEvent, Category, PlatformStats, WinnerRecord } from '../types.ts';
 
 interface HomePageProps {
@@ -218,6 +219,16 @@ export function HomePage({ stats, events, categories, winners, onNavigate }: Hom
                           {seatInfo.text}
                         </span>
                       </p>
+                      {(ev.feedback_count || 0) > 0 || ev.status === 'Completed' ? (
+                        <div className="pt-0.5">
+                          <StarRatingDisplay
+                            rating={ev.avg_rating}
+                            count={ev.feedback_count}
+                            size="xs"
+                            emptyLabel="No reviews yet"
+                          />
+                        </div>
+                      ) : null}
                     </div>
                   </div>
                 </div>
@@ -330,8 +341,16 @@ export function HomePage({ stats, events, categories, winners, onNavigate }: Hom
                       </p>
                     </div>
 
-                    <div className="pt-1 text-[11px] text-slate-500 dark:text-slate-400">
-                      Payment: UPI / Bank Transfer · Verification Required
+                    <div className="pt-1 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                      <span>Payment: UPI / Bank Transfer · Verification Required</span>
+                      {((ev.feedback_count || 0) > 0 || ev.status === 'Completed') && (
+                        <StarRatingDisplay
+                          rating={ev.avg_rating}
+                          count={ev.feedback_count}
+                          size="xs"
+                          emptyLabel="No reviews yet"
+                        />
+                      )}
                     </div>
                   </div>
                 </div>
@@ -448,6 +467,16 @@ export function HomePage({ stats, events, categories, winners, onNavigate }: Hom
                           {ev.is_demo === 1 ? ' · Demo Data' : ''}
                         </span>
                       </p>
+                      {((ev.feedback_count || 0) > 0 || ev.status === 'Completed') && (
+                        <div className="pt-0.5">
+                          <StarRatingDisplay
+                            rating={ev.avg_rating}
+                            count={ev.feedback_count}
+                            size="xs"
+                            emptyLabel="No reviews yet"
+                          />
+                        </div>
+                      )}
                     </div>
                   </div>
                 </div>

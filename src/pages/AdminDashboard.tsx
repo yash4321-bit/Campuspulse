@@ -5,8 +5,10 @@ import {
   CreditCard,
   Download,
   Eye,
+  EyeOff,
   FileText,
   Plus,
+  Search,
   ShieldCheck,
   Trash2,
   X,
@@ -20,15 +22,18 @@ import {
   type EventFormConfigState,
 } from '../components/EventConfigFormFields.tsx';
 import { QrAttendanceScanner } from '../components/QrAttendanceScanner.tsx';
+import { StarRatingDisplay } from '../components/StarRating.tsx';
 import { downloadAdminAnalyticsPdf } from '../utils/pdf.ts';
 import type {
   AppPage,
   CampusEvent,
   Category,
   FeedbackItem,
+  PaymentGatewayStatus,
   PaymentRecord,
   Registration,
   User,
+  WebsiteReviewItem,
 } from '../types.ts';
 
 interface AdminDashboardProps {
@@ -54,6 +59,11 @@ interface AdminOverview {
     pendingPaymentVerifications: number;
     rejectedPayments: number;
     totalCollectedRevenue: number;
+    totalEventReviews?: number;
+    hiddenEventReviews?: number;
+    approvedWebsiteReviews?: number;
+    pendingWebsiteReviews?: number;
+    avgWebsiteRating?: number;
   };
   pendingEvents: CampusEvent[];
   pendingResults: Array<{
@@ -120,13 +130,16 @@ export function AdminDashboard({
     | 'attendance'
     | 'results'
     | 'users'
-    | 'feedback'
+    | 'event-reviews'
+    | 'website-reviews'
+    | 'enquiries'
     | 'audit'
   >('analytics');
 
   const [overview, setOverview] = useState<AdminOverview | null>(null);
   const [events, setEvents] = useState<CampusEvent[]>([]);
   const [payments, setPayments] = useState<PaymentRecord[]>([]);
+  const [gatewayStatus, setGatewayStatus] = useState<PaymentGatewayStatus | null>(null);
   const [paymentFilter, setPaymentFilter] = useState<string>('ALL');
   const [paymentEventFilter, setPaymentEventFilter] = useState<string>('ALL');
   const [proofModal, setProofModal] = useState<{ payment: PaymentRecord; url: string } | null>(null);
@@ -136,6 +149,36 @@ export function AdminDashboard({
 
   const [users, setUsers] = useState<User[]>([]);
   const [feedbackList, setFeedbackList] = useState<FeedbackItem[]>([]);
+  const [perEventReviewSummary, setPerEventReviewSummary] = useState<
+    Array<{
+      event_id: number;
+      event_title: string;
+      avg_rating: number | null;
+      approved_count: number;
+      hidden_count: number;
+    }>
+  >([]);
+  const [eventReviewFilter, setEventReviewFilter] = useState<string>('ALL');
+  const [eventReviewStatusFilter, setEventReviewStatusFilter] = useState<'ALL' | 'APPROVED' | 'HIDDEN'>('ALL');
+
+  const [websiteReviews, setWebsiteReviews] = useState<WebsiteReviewItem[]>([]);
+  const [websiteReviewSummary, setWebsiteReviewSummary] = useState<{
+    averageApprovedRating: number;
+    totalCount: number;
+    approvedCount: number;
+    pendingCount: number;
+    rejectedCount: number;
+  }>({
+    averageApprovedRating: 0,
+    totalCount: 0,
+    approvedCount: 0,
+    pendingCount: 0,
+    rejectedCount: 0,
+  });
+  const [websiteReviewFilter, setWebsiteReviewFilter] = useState<'ALL' | 'PENDING' | 'APPROVED' | 'REJECTED'>('ALL');
+  const [rejectWebsiteModal, setRejectWebsiteModal] = useState<WebsiteReviewItem | null>(null);
+  const [rejectWebsiteReason, setRejectWebsiteReason] = useState('');
+
   const [contactMessages, setContactMessages] = useState<
     Array<{ id: number; name: string; email: string; subject: string; message: string; created_at: string }>
   >([]);
@@ -179,25 +222,45 @@ export function AdminDashboard({
   const [resPos, setResPos] = useState(1);
   const [resAch, setResAch] = useState('1st Place — Gold Medalist');
 
+  // Registrations filters
+  const [regSearch, setRegSearch] = useState('');
+  const [regEventFilter, setRegEventFilter] = useState('ALL');
+  const [regTypeFilter, setRegTypeFilter] = useState<'ALL' | 'FREE' | 'PAID'>('ALL');
+  const [regStatusFilter, setRegStatusFilter] = useState('ALL');
+  const [regPayFilter, setRegPayFilter] = useState('ALL');
+  const [regDeptFilter, setRegDeptFilter] = useState('ALL');
+
   // Category creation
   const [newCatName, setNewCatName] = useState('');
 
   const loadAll = useCallback(async () => {
     try {
-      const [ovRes, evRes, payRes, usrRes, fbRes, logRes, msgRes] = await Promise.all([
+      const [ovRes, evRes, payRes, gwRes, usrRes, fbRes, wrRes, logRes, msgRes] = await Promise.all([
         apiFetch<AdminOverview>('/api/admin/overview'),
         apiFetch<{ events: CampusEvent[] }>('/api/events?includeAll=1'),
         apiFetch<{ payments: PaymentRecord[] }>('/api/admin/payments'),
+        apiFetch<PaymentGatewayStatus>('/api/payments/gateway-status'),
         apiFetch<{ users: User[] }>('/api/admin/users'),
-        apiFetch<{ feedback: FeedbackItem[] }>('/api/feedback'),
+        apiFetch<{
+          feedback: FeedbackItem[];
+          perEventSummary?: typeof perEventReviewSummary;
+        }>('/api/feedback'),
+        apiFetch<{
+          summary: typeof websiteReviewSummary;
+          reviews: WebsiteReviewItem[];
+        }>('/api/admin/website-reviews'),
         apiFetch<{ logs: typeof auditLogs }>('/api/admin/audit-logs'),
         apiFetch<{ messages: typeof contactMessages }>('/api/admin/contact-messages'),
       ]);
       setOverview(ovRes);
       setEvents(evRes.events || []);
       setPayments(payRes.payments || []);
+      setGatewayStatus(gwRes);
       setUsers(usrRes.users || []);
       setFeedbackList(fbRes.feedback || []);
+      setPerEventReviewSummary(fbRes.perEventSummary || []);
+      setWebsiteReviews(wrRes.reviews || []);
+      if (wrRes.summary) setWebsiteReviewSummary(wrRes.summary);
       setAuditLogs(logRes.logs || []);
       setContactMessages(msgRes.messages || []);
       if ((evRes.events || []).length > 0 && !selectedEventId) {
@@ -432,11 +495,126 @@ export function AdminDashboard({
     onEventsChanged();
   };
 
+  const handleEventReviewModeration = async (
+    reviewId: number,
+    moderation_status: 'APPROVED' | 'HIDDEN'
+  ) => {
+    try {
+      await apiFetch(`/api/admin/event-reviews/${reviewId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          moderation_status,
+          moderation_reason:
+            moderation_status === 'HIDDEN' ? 'Hidden by Administrator during moderation' : undefined,
+        }),
+      });
+      pushToast(
+        moderation_status === 'HIDDEN'
+          ? 'Event review hidden from public listings.'
+          : 'Event review restored to public listings.',
+        'success'
+      );
+      await loadAll();
+      onEventsChanged();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Failed to update event review', 'error');
+    }
+  };
+
+  const handleDeleteEventReview = async (reviewId: number) => {
+    try {
+      await apiFetch(`/api/admin/event-reviews/${reviewId}`, { method: 'DELETE' });
+      pushToast('Event review permanently deleted.', 'info');
+      await loadAll();
+      onEventsChanged();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Failed to delete event review', 'error');
+    }
+  };
+
+  const handleWebsiteReviewModeration = async (
+    reviewId: number,
+    moderation_status: 'APPROVED' | 'REJECTED',
+    moderation_reason?: string
+  ) => {
+    try {
+      await apiFetch(`/api/admin/website-reviews/${reviewId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ moderation_status, moderation_reason }),
+      });
+      pushToast(
+        moderation_status === 'APPROVED'
+          ? 'Website review approved and published.'
+          : 'Website review rejected.',
+        moderation_status === 'APPROVED' ? 'success' : 'info'
+      );
+      setRejectWebsiteModal(null);
+      setRejectWebsiteReason('');
+      await loadAll();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Failed to moderate website review', 'error');
+    }
+  };
+
+  const handleDeleteWebsiteReview = async (reviewId: number) => {
+    try {
+      await apiFetch(`/api/admin/website-reviews/${reviewId}`, { method: 'DELETE' });
+      pushToast('Website review permanently deleted.', 'info');
+      await loadAll();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Failed to delete website review', 'error');
+    }
+  };
+
   const filteredPayments = payments.filter((p) => {
     if (paymentFilter !== 'ALL' && p.verification_status !== paymentFilter) return false;
     if (paymentEventFilter !== 'ALL' && String(p.event_id) !== paymentEventFilter) return false;
     return true;
   });
+
+  const filteredEventReviews = feedbackList.filter((f) => {
+    if (eventReviewFilter !== 'ALL' && String(f.event_id) !== eventReviewFilter) return false;
+    const status = f.moderation_status || 'APPROVED';
+    if (eventReviewStatusFilter !== 'ALL' && status !== eventReviewStatusFilter) return false;
+    return true;
+  });
+
+  const filteredWebsiteReviews = websiteReviews.filter((w) => {
+    const status = w.moderation_status || 'PENDING';
+    if (websiteReviewFilter !== 'ALL' && status !== websiteReviewFilter) return false;
+    return true;
+  });
+
+  const allRegistrations = overview?.allRegistrations || [];
+  const registrationDepartments = Array.from(
+    new Set(allRegistrations.map((r) => r.department).filter(Boolean))
+  ).sort();
+
+  const filteredRegistrations = allRegistrations.filter((r) => {
+    if (regEventFilter !== 'ALL' && String(r.event_id) !== regEventFilter) return false;
+    if (regTypeFilter !== 'ALL' && r.event_type !== regTypeFilter) return false;
+    if (regStatusFilter !== 'ALL' && r.status !== regStatusFilter) return false;
+    if (regPayFilter !== 'ALL' && r.payment_status !== regPayFilter) return false;
+    if (regDeptFilter !== 'ALL' && r.department !== regDeptFilter) return false;
+    if (regSearch.trim()) {
+      const q = regSearch.trim().toLowerCase();
+      const hay = `${r.student_name} ${r.email} ${r.usn} ${r.registration_code} ${r.event_title || ''}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  const buildFilteredRegistrationsCsvUrl = () => {
+    const params = new URLSearchParams();
+    if (regSearch.trim()) params.set('search', regSearch.trim());
+    if (regEventFilter !== 'ALL') params.set('eventId', regEventFilter);
+    if (regTypeFilter !== 'ALL') params.set('eventType', regTypeFilter);
+    if (regStatusFilter !== 'ALL') params.set('status', regStatusFilter);
+    if (regPayFilter !== 'ALL') params.set('paymentStatus', regPayFilter);
+    if (regDeptFilter !== 'ALL') params.set('department', regDeptFilter);
+    const qs = params.toString();
+    return qs ? `/api/admin/export/registrations.csv?${qs}` : '/api/admin/export/registrations.csv';
+  };
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10 space-y-8">
@@ -573,13 +751,15 @@ export function AdminDashboard({
         {(
           [
             ['analytics', 'Analytics & Overview'],
-            ['payments', `Payment Verification (${overview?.stats.pendingPaymentVerifications || 0})`],
+            ['payments', `Payment Management (${overview?.stats.pendingPaymentVerifications || 0})`],
             ['events', `Events & Approvals (${overview?.pendingEvents.length || 0})`],
             ['registrations', 'Registrations'],
             ['attendance', 'QR Attendance'],
             ['results', `Winners & Leaderboard (${overview?.pendingResults.length || 0})`],
             ['users', 'Users & Organizers'],
-            ['feedback', 'Feedback & Enquiries'],
+            ['event-reviews', `Event Reviews (${feedbackList.length})`],
+            ['website-reviews', `Website Reviews (${websiteReviewSummary.pendingCount} pending)`],
+            ['enquiries', `Enquiries (${contactMessages.length})`],
             ['audit', 'Audit Logs'],
           ] as const
         ).map(([key, label]) => (
@@ -736,15 +916,29 @@ export function AdminDashboard({
         </div>
       )}
 
-      {/* Payment Verification Tab */}
+      {/* Payment Management Tab */}
       {tab === 'payments' && (
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
-              <CreditCard className="h-5 w-5 text-violet-600" />
-              <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
-                Manual Payment Verification Desk
-              </h2>
+            <div>
+              <div className="flex items-center gap-2">
+                <CreditCard className="h-5 w-5 text-violet-600" />
+                <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
+                  Payment Management & Verification Desk
+                </h2>
+              </div>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Active mode:{' '}
+                <span className="font-semibold text-slate-700 dark:text-slate-300">
+                  {gatewayStatus?.mode === 'RAZORPAY'
+                    ? 'Razorpay Automated (Webhook + Server Check)'
+                    : gatewayStatus?.mode === 'CASHFREE'
+                      ? 'Cashfree Automated (Webhook + Server Check)'
+                      : `PhonePe UPI QR (${gatewayStatus?.manualUpiId || '9036341673@ybl'}) · Manual Admin Verification`}
+                </span>
+                {' · '}
+                Razorpay/Cashfree Webhook Endpoints Ready
+              </p>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
@@ -754,8 +948,8 @@ export function AdminDashboard({
                 className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-semibold"
               >
                 <option value="ALL">All Statuses ({payments.length})</option>
-                <option value="SUBMITTED">Submitted for Review</option>
-                <option value="VERIFIED">Verified</option>
+                <option value="SUBMITTED">Pending Verification</option>
+                <option value="VERIFIED">Approved</option>
                 <option value="REJECTED">Rejected</option>
                 <option value="REFUNDED">Refunded</option>
               </select>
@@ -777,16 +971,70 @@ export function AdminDashboard({
             </div>
           </div>
 
+          {/* Payment Summary Metrics */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div className="rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/60 dark:bg-emerald-950/20 p-4">
+              <p className="text-xs font-semibold text-emerald-800 dark:text-emerald-300">
+                Total Successful Payments
+              </p>
+              <div className="mt-1 flex items-baseline justify-between gap-2">
+                <p className="font-display text-2xl font-bold tabular-nums text-emerald-900 dark:text-emerald-200">
+                  {overview?.stats.totalVerifiedPayments ??
+                    payments.filter((p) => p.verification_status === 'VERIFIED').length}
+                </p>
+                <span className="font-mono text-xs font-bold text-emerald-700 dark:text-emerald-400">
+                  Rs. {(overview?.stats.totalCollectedRevenue ?? 0).toLocaleString('en-IN')}
+                </span>
+              </div>
+              <p className="text-[11px] text-emerald-700/80 dark:text-emerald-400/80 mt-0.5">
+                Confirmed registrations & reserved seats
+              </p>
+            </div>
+
+            <div className="rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/60 dark:bg-amber-950/20 p-4">
+              <p className="text-xs font-semibold text-amber-800 dark:text-amber-300">
+                Pending Payments
+              </p>
+              <p className="mt-1 font-display text-2xl font-bold tabular-nums text-amber-900 dark:text-amber-200">
+                {overview?.stats.pendingPaymentVerifications ??
+                  payments.filter((p) => p.verification_status === 'SUBMITTED').length}
+              </p>
+              <p className="text-[11px] text-amber-700/80 dark:text-amber-400/80 mt-0.5">
+                Verify actual credit in 9036341673@ybl before approving
+              </p>
+            </div>
+
+            <div className="rounded-xl border border-rose-200 dark:border-rose-900/60 bg-rose-50/60 dark:bg-rose-950/20 p-4">
+              <p className="text-xs font-semibold text-rose-800 dark:text-rose-300">
+                Rejected Payments
+              </p>
+              <p className="mt-1 font-display text-2xl font-bold tabular-nums text-rose-900 dark:text-rose-200">
+                {overview?.stats.rejectedPayments ??
+                  payments.filter((p) => p.verification_status === 'REJECTED').length}
+              </p>
+              <p className="text-[11px] text-rose-700/80 dark:text-rose-400/80 mt-0.5">
+                Temporary holds released automatically
+              </p>
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 px-4 py-2.5 text-xs text-slate-600 dark:text-slate-300 flex items-center gap-2">
+            <ShieldCheck className="h-4 w-4 text-violet-600 shrink-0" />
+            <span>
+              Verification rule: Only click <strong className="text-slate-900 dark:text-white">Approve</strong> after matching the 12-digit UTR and exact fee in your PhonePe Business / bank statement (<span className="font-mono font-semibold">9036341673@ybl</span>). Screenshots are optional and never auto-confirm seats.
+            </span>
+          </div>
+
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-x-auto">
             <table className="w-full text-sm text-left">
               <thead className="bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 text-xs font-semibold text-slate-500">
                 <tr>
-                  <th className="px-4 py-3">Reg ID & Student</th>
-                  <th className="px-4 py-3">Event</th>
-                  <th className="px-4 py-3">Method & Amount</th>
-                  <th className="px-4 py-3">UTR / Reference</th>
-                  <th className="px-4 py-3">Proof</th>
-                  <th className="px-4 py-3">Status</th>
+                  <th className="px-4 py-3">Student & Gmail</th>
+                  <th className="px-4 py-3">Event & Fee</th>
+                  <th className="px-4 py-3">UTR Number & Paid</th>
+                  <th className="px-4 py-3">Screenshot</th>
+                  <th className="px-4 py-3">Submission Date</th>
+                  <th className="px-4 py-3">Payment Status</th>
                   <th className="px-4 py-3 text-right">Actions</th>
                 </tr>
               </thead>
@@ -802,24 +1050,34 @@ export function AdminDashboard({
                     <tr key={p.id}>
                       <td className="px-4 py-3">
                         <p className="font-mono font-bold text-violet-700 dark:text-violet-400">
-                          {p.registration_code}
+                          {p.payment_submission_id || p.registration_code}
                         </p>
                         <p className="font-semibold text-slate-900 dark:text-white">
                           {p.student_name}
                         </p>
-                        <p className="text-slate-500">
-                          {p.usn} · {p.department}
+                        <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                          {p.student_email || '—'}
+                        </p>
+                        <p className="text-[11px] text-slate-400">
+                          {p.registration_code} · {p.usn}
                         </p>
                       </td>
-                      <td className="px-4 py-3 font-medium">
-                        {p.event_title}
-                        <p className="text-[11px] text-slate-400">{p.submitted_at}</p>
+                      <td className="px-4 py-3">
+                        <p className="font-semibold text-slate-900 dark:text-white">
+                          {p.event_title}
+                        </p>
+                        <p className="font-mono text-[11px] text-slate-500 mt-0.5">
+                          Event Fee: Rs. {p.event_fee ?? p.amount}
+                        </p>
                       </td>
                       <td className="px-4 py-3 font-mono">
-                        <p className="font-bold text-slate-900 dark:text-white">Rs. {p.amount}</p>
-                        <p className="text-[11px] text-slate-500">{p.payment_method}</p>
+                        <p className="font-bold text-slate-900 dark:text-white">
+                          {p.transaction_reference}
+                        </p>
+                        <p className="text-[11px] text-slate-500">
+                          Rs. {p.amount} · {p.payment_method === 'UPI' ? 'PhonePe UPI' : 'Bank'}
+                        </p>
                       </td>
-                      <td className="px-4 py-3 font-mono font-semibold">{p.transaction_reference}</td>
                       <td className="px-4 py-3">
                         {p.proof_filename ? (
                           <button
@@ -828,15 +1086,18 @@ export function AdminDashboard({
                             className="inline-flex items-center gap-1 rounded border border-slate-300 dark:border-slate-700 px-2.5 py-1 font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
                           >
                             <Eye className="h-3.5 w-3.5" />
-                            <span>View Proof</span>
+                            <span>View Screenshot</span>
                           </button>
                         ) : (
-                          <span className="text-slate-400">Demo Seed</span>
+                          <span className="text-slate-400">Not uploaded</span>
                         )}
+                      </td>
+                      <td className="px-4 py-3 font-mono text-[11px] text-slate-500 whitespace-nowrap">
+                        {p.submitted_at}
                       </td>
                       <td className="px-4 py-3">
                         <span
-                          className={`rounded px-2 py-0.5 text-[10px] font-bold ${
+                          className={`rounded px-2 py-0.5 text-[10px] font-bold whitespace-nowrap ${
                             p.verification_status === 'VERIFIED'
                               ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
                               : p.verification_status === 'REJECTED'
@@ -846,7 +1107,13 @@ export function AdminDashboard({
                                   : 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
                           }`}
                         >
-                          {p.verification_status}
+                          {p.verification_status === 'SUBMITTED'
+                            ? 'Pending Verification'
+                            : p.verification_status === 'VERIFIED'
+                              ? 'Approved'
+                              : p.verification_status === 'REJECTED'
+                                ? 'Rejected'
+                                : 'Refunded'}
                         </span>
                         {p.rejection_reason && (
                           <p className="text-[10px] text-rose-600 mt-1 max-w-[180px]">
@@ -859,9 +1126,10 @@ export function AdminDashboard({
                           <button
                             type="button"
                             onClick={() => void handlePaymentAction(p.id, 'VERIFIED')}
+                            title="Confirm transaction in 9036341673@ybl before approving"
                             className="rounded bg-emerald-700 hover:bg-emerald-800 text-white px-2.5 py-1 font-semibold cursor-pointer"
                           >
-                            Verify
+                            Approve
                           </button>
                         )}
                         {p.verification_status !== 'REJECTED' && p.verification_status !== 'REFUNDED' && (
@@ -1104,56 +1372,190 @@ export function AdminDashboard({
 
       {/* Registrations Tab */}
       {tab === 'registrations' && overview && (
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-x-auto">
-          <table className="w-full text-sm text-left">
-            <thead className="bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 text-xs font-semibold text-slate-500">
-              <tr>
-                <th className="px-4 py-3">Ticket ID</th>
-                <th className="px-4 py-3">Event</th>
-                <th className="px-4 py-3">Student</th>
-                <th className="px-4 py-3">USN / Dept</th>
-                <th className="px-4 py-3">Payment</th>
-                <th className="px-4 py-3">Attendance</th>
-                <th className="px-4 py-3">Status</th>
-                <th className="px-4 py-3 text-right">Actions</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-              {overview.allRegistrations.map((r) => (
-                <tr key={r.id}>
-                  <td className="px-4 py-3 font-mono text-xs">{r.registration_code}</td>
-                  <td className="px-4 py-3 text-xs font-medium">{r.event_title}</td>
-                  <td className="px-4 py-3 font-semibold">{r.student_name}</td>
-                  <td className="px-4 py-3 text-xs text-slate-500">
-                    {r.usn} · {r.department}
-                  </td>
-                  <td className="px-4 py-3 text-xs font-mono">
-                    {r.payment_status}
-                  </td>
-                  <td className="px-4 py-3 text-xs">
-                    {r.attendance_marked === 1 ? 'Checked In' : 'Pending'}
-                  </td>
-                  <td className="px-4 py-3 text-xs font-semibold">{r.status}</td>
-                  <td className="px-4 py-3 text-right space-x-2 whitespace-nowrap">
-                    <button
-                      type="button"
-                      onClick={() => void handleRegStatus(r.id, 'CONFIRMED')}
-                      className="text-xs font-semibold text-emerald-700 hover:underline cursor-pointer"
-                    >
-                      Confirm
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleRegStatus(r.id, 'REJECTED')}
-                      className="text-xs font-semibold text-rose-600 hover:underline cursor-pointer"
-                    >
-                      Reject
-                    </button>
-                  </td>
+        <div className="space-y-4">
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div className="relative flex-1 max-w-md">
+                <Search className="h-4 w-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={regSearch}
+                  onChange={(e) => setRegSearch(e.target.value)}
+                  placeholder="Search student name, email, USN, ticket ID, or event..."
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 pl-9 pr-3 py-2 text-xs"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-medium text-slate-500 tabular-nums">
+                  Showing {filteredRegistrations.length} of {allRegistrations.length} registrations
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRegSearch('');
+                    setRegEventFilter('ALL');
+                    setRegTypeFilter('ALL');
+                    setRegStatusFilter('ALL');
+                    setRegPayFilter('ALL');
+                    setRegDeptFilter('ALL');
+                  }}
+                  className="rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  Reset
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void downloadProtectedFile(
+                      buildFilteredRegistrationsCsvUrl(),
+                      'campuspulse-registrations-filtered.csv'
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-violet-700 hover:bg-violet-800 text-white px-3.5 py-1.5 text-xs font-semibold cursor-pointer"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>Export Filtered CSV</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
+              <select
+                value={regEventFilter}
+                onChange={(e) => setRegEventFilter(e.target.value)}
+                className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 text-xs"
+              >
+                <option value="ALL">All Events</option>
+                {events.map((ev) => (
+                  <option key={ev.id} value={String(ev.id)}>
+                    {ev.title}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={regTypeFilter}
+                onChange={(e) => setRegTypeFilter(e.target.value as 'ALL' | 'FREE' | 'PAID')}
+                className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 text-xs"
+              >
+                <option value="ALL">Free & Paid</option>
+                <option value="FREE">Free Events Only</option>
+                <option value="PAID">Paid Events Only</option>
+              </select>
+
+              <select
+                value={regStatusFilter}
+                onChange={(e) => setRegStatusFilter(e.target.value)}
+                className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 text-xs"
+              >
+                <option value="ALL">All Reg Statuses</option>
+                <option value="CONFIRMED">Confirmed</option>
+                <option value="PENDING">Pending</option>
+                <option value="WAITLISTED">Waitlisted</option>
+                <option value="REJECTED">Rejected</option>
+                <option value="CANCELLED">Cancelled</option>
+              </select>
+
+              <select
+                value={regPayFilter}
+                onChange={(e) => setRegPayFilter(e.target.value)}
+                className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 text-xs"
+              >
+                <option value="ALL">All Payment Statuses</option>
+                <option value="NOT_REQUIRED">Not Required (Free)</option>
+                <option value="PENDING_PAYMENT">Pending Payment</option>
+                <option value="SUBMITTED">Submitted (Awaiting Verify)</option>
+                <option value="VERIFIED">Verified</option>
+                <option value="REJECTED">Rejected</option>
+                <option value="REFUNDED">Refunded</option>
+              </select>
+
+              <select
+                value={regDeptFilter}
+                onChange={(e) => setRegDeptFilter(e.target.value)}
+                className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 text-xs"
+              >
+                <option value="ALL">All Departments</option>
+                {registrationDepartments.map((dept) => (
+                  <option key={dept} value={dept}>
+                    {dept}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-x-auto">
+            <table className="w-full text-sm text-left">
+              <thead className="bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 text-xs font-semibold text-slate-500">
+                <tr>
+                  <th className="px-4 py-3">Ticket ID</th>
+                  <th className="px-4 py-3">Event</th>
+                  <th className="px-4 py-3">Student & Email</th>
+                  <th className="px-4 py-3">USN / Dept</th>
+                  <th className="px-4 py-3">Payment</th>
+                  <th className="px-4 py-3">Attendance</th>
+                  <th className="px-4 py-3">Status</th>
+                  <th className="px-4 py-3 text-right">Actions</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                {filteredRegistrations.length === 0 ? (
+                  <tr>
+                    <td colSpan={8} className="px-4 py-8 text-center text-xs text-slate-500">
+                      No registrations match the current search or filter selection.
+                    </td>
+                  </tr>
+                ) : (
+                  filteredRegistrations.map((r) => (
+                    <tr key={r.id}>
+                      <td className="px-4 py-3 font-mono text-xs">{r.registration_code}</td>
+                      <td className="px-4 py-3 text-xs font-medium">
+                        <p>{r.event_title}</p>
+                        {r.event_type && (
+                          <span className="text-[10px] text-slate-400 font-mono">
+                            {r.event_type}
+                            {r.event_type === 'PAID' ? ` · Rs. ${r.registration_fee ?? 0}` : ''}
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-4 py-3">
+                        <p className="font-semibold text-xs text-slate-900 dark:text-white">
+                          {r.student_name}
+                        </p>
+                        <p className="text-[11px] text-slate-500">{r.email}</p>
+                      </td>
+                      <td className="px-4 py-3 text-xs text-slate-500">
+                        {r.usn} · {r.department}
+                      </td>
+                      <td className="px-4 py-3 text-xs font-mono">{r.payment_status}</td>
+                      <td className="px-4 py-3 text-xs">
+                        {r.attendance_marked === 1 ? 'Checked In' : 'Pending'}
+                      </td>
+                      <td className="px-4 py-3 text-xs font-semibold">{r.status}</td>
+                      <td className="px-4 py-3 text-right space-x-2 whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => void handleRegStatus(r.id, 'CONFIRMED')}
+                          className="text-xs font-semibold text-emerald-700 hover:underline cursor-pointer"
+                        >
+                          Confirm
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleRegStatus(r.id, 'REJECTED')}
+                          className="text-xs font-semibold text-rose-600 hover:underline cursor-pointer"
+                        >
+                          Reject
+                        </button>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
 
@@ -1452,51 +1854,380 @@ export function AdminDashboard({
         </div>
       )}
 
-      {/* Feedback & Enquiries Tab */}
-      {tab === 'feedback' && (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
-            <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 text-sm font-bold">
-              Event Participant Feedback ({feedbackList.length})
+      {/* SECTION 1: Event Review Management Tab */}
+      {tab === 'event-reviews' && (
+        <div className="space-y-6">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
+              <p className="text-[11px] text-slate-500">Total Event Reviews</p>
+              <p className="mt-1 font-display text-2xl font-bold tabular-nums text-slate-900 dark:text-white">
+                {feedbackList.length}
+              </p>
             </div>
-            <div className="divide-y divide-slate-200 dark:divide-slate-800 max-h-96 overflow-y-auto">
-              {feedbackList.length === 0 ? (
-                <p className="p-6 text-sm text-slate-500">No feedback submitted yet.</p>
-              ) : (
-                feedbackList.map((f) => (
-                  <div key={f.id} className="p-4 space-y-1 text-xs">
-                    <div className="flex justify-between font-semibold">
-                      <span>
-                        {f.event_title} · {f.student_name}
-                      </span>
-                      <span className="text-amber-600">{f.rating}/5</span>
-                    </div>
-                    <p className="text-slate-600 dark:text-slate-300">{f.comments}</p>
-                    {f.suggestions && <p className="text-slate-400">Suggestion: {f.suggestions}</p>}
-                  </div>
-                ))
-              )}
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
+              <p className="text-[11px] text-slate-500">Visible (Approved)</p>
+              <p className="mt-1 font-display text-2xl font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
+                {feedbackList.filter((f) => (f.moderation_status || 'APPROVED') === 'APPROVED').length}
+              </p>
+            </div>
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
+              <p className="text-[11px] text-slate-500">Hidden Reviews</p>
+              <p className="mt-1 font-display text-2xl font-bold tabular-nums text-rose-600 dark:text-rose-400">
+                {feedbackList.filter((f) => f.moderation_status === 'HIDDEN').length}
+              </p>
+            </div>
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
+              <p className="text-[11px] text-slate-500">Events With Reviews</p>
+              <p className="mt-1 font-display text-2xl font-bold tabular-nums text-violet-700 dark:text-violet-400">
+                {perEventReviewSummary.length}
+              </p>
             </div>
           </div>
 
-          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
-            <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 text-sm font-bold">
-              Contact Form Enquiries ({contactMessages.length})
-            </div>
-            <div className="divide-y divide-slate-200 dark:divide-slate-800 max-h-96 overflow-y-auto">
-              {contactMessages.length === 0 ? (
-                <p className="p-6 text-sm text-slate-500">No contact enquiries yet.</p>
-              ) : (
-                contactMessages.map((m) => (
-                  <div key={m.id} className="p-4 space-y-1 text-xs">
-                    <p className="font-semibold">
-                      {m.subject} · <span className="font-normal">{m.name} ({m.email})</span>
-                    </p>
-                    <p className="text-slate-600 dark:text-slate-300">{m.message}</p>
+          {perEventReviewSummary.length > 0 && (
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3">
+              <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                Per-Event Average Ratings (Visible Reviews Only)
+              </h2>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                {perEventReviewSummary.map((summary) => (
+                  <div
+                    key={summary.event_id}
+                    className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 flex items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                        {summary.event_title}
+                      </p>
+                      <p className="text-[11px] text-slate-500 tabular-nums">
+                        Visible: {summary.approved_count} · Hidden: {summary.hidden_count}
+                      </p>
+                    </div>
+                    <StarRatingDisplay
+                      rating={summary.avg_rating}
+                      count={summary.approved_count}
+                      size="xs"
+                      emptyLabel="0"
+                    />
                   </div>
-                ))
-              )}
+                ))}
+              </div>
             </div>
+          )}
+
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="inline-flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-800">
+              {(['ALL', 'APPROVED', 'HIDDEN'] as const).map((status) => (
+                <button
+                  key={status}
+                  type="button"
+                  onClick={() => setEventReviewStatusFilter(status)}
+                  className={`px-3 py-1.5 text-xs font-semibold rounded-md cursor-pointer ${
+                    eventReviewStatusFilter === status
+                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
+                      : 'text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  {status === 'ALL' ? 'All Reviews' : status === 'APPROVED' ? 'Visible' : 'Hidden'}
+                </button>
+              ))}
+            </div>
+
+            <select
+              value={eventReviewFilter}
+              onChange={(e) => setEventReviewFilter(e.target.value)}
+              className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs font-medium"
+            >
+              <option value="ALL">All Events ({feedbackList.length})</option>
+              {events.map((ev) => (
+                <option key={ev.id} value={String(ev.id)}>
+                  {ev.title}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 divide-y divide-slate-200 dark:divide-slate-800">
+            {filteredEventReviews.length === 0 ? (
+              <p className="p-8 text-center text-sm text-slate-500">
+                No event reviews match the selected filters.
+              </p>
+            ) : (
+              filteredEventReviews.map((f) => {
+                const isHidden = f.moderation_status === 'HIDDEN';
+                return (
+                  <div
+                    key={f.id}
+                    className={`p-5 flex flex-col lg:flex-row lg:items-start justify-between gap-4 ${
+                      isHidden ? 'bg-rose-50/40 dark:bg-rose-950/10' : ''
+                    }`}
+                  >
+                    <div className="space-y-2 min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        <span className="font-bold text-violet-700 dark:text-violet-400">
+                          {f.event_title}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-semibold text-slate-900 dark:text-white">
+                          {f.student_name}
+                        </span>
+                        {f.student_email && (
+                          <span className="text-slate-500">({f.student_email})</span>
+                        )}
+                        <span aria-hidden="true">·</span>
+                        <span className="text-slate-500">{f.department}</span>
+                        <span aria-hidden="true">·</span>
+                        <span
+                          className={`font-semibold ${
+                            isHidden
+                              ? 'text-rose-600 dark:text-rose-400'
+                              : 'text-emerald-700 dark:text-emerald-400'
+                          }`}
+                        >
+                          {isHidden ? 'HIDDEN' : 'VISIBLE'}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-3 text-xs">
+                        <StarRatingDisplay rating={f.rating} size="sm" />
+                        <span className="text-slate-500 tabular-nums">
+                          Organization: {f.organization_rating}/5
+                        </span>
+                        <span className="text-slate-400 font-mono tabular-nums">
+                          {(f.updated_at || f.created_at).slice(0, 10)}
+                        </span>
+                      </div>
+
+                      <p className="text-sm text-slate-700 dark:text-slate-200">{f.comments}</p>
+                      {f.suggestions && (
+                        <p className="text-xs text-slate-500">
+                          Suggestion: {f.suggestions}
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleEventReviewModeration(
+                            f.id,
+                            isHidden ? 'APPROVED' : 'HIDDEN'
+                          )
+                        }
+                        className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold cursor-pointer ${
+                          isHidden
+                            ? 'bg-emerald-700 hover:bg-emerald-800 text-white'
+                            : 'border border-amber-400 text-amber-800 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/30'
+                        }`}
+                      >
+                        {isHidden ? (
+                          <>
+                            <Eye className="h-3.5 w-3.5" />
+                            <span>Restore</span>
+                          </>
+                        ) : (
+                          <>
+                            <EyeOff className="h-3.5 w-3.5" />
+                            <span>Hide</span>
+                          </>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteEventReview(f.id)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-rose-300 dark:border-rose-800 text-rose-700 dark:text-rose-400 px-3 py-1.5 text-xs font-semibold hover:bg-rose-50 dark:hover:bg-rose-950/30 cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        <span>Delete</span>
+                      </button>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* SECTION 2: Website Review Management Tab */}
+      {tab === 'website-reviews' && (
+        <div className="space-y-6">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
+              <p className="text-[11px] text-slate-500">Avg Approved Website Rating</p>
+              <p className="mt-1 font-display text-2xl font-bold tabular-nums text-violet-700 dark:text-violet-400">
+                {websiteReviewSummary.approvedCount > 0
+                  ? `${websiteReviewSummary.averageApprovedRating.toFixed(1)} / 5`
+                  : '—'}
+              </p>
+            </div>
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
+              <p className="text-[11px] text-slate-500">Pending Approval</p>
+              <p className="mt-1 font-display text-2xl font-bold tabular-nums text-amber-600 dark:text-amber-400">
+                {websiteReviewSummary.pendingCount}
+              </p>
+            </div>
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
+              <p className="text-[11px] text-slate-500">Approved & Public</p>
+              <p className="mt-1 font-display text-2xl font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
+                {websiteReviewSummary.approvedCount}
+              </p>
+            </div>
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
+              <p className="text-[11px] text-slate-500">Rejected</p>
+              <p className="mt-1 font-display text-2xl font-bold tabular-nums text-rose-600 dark:text-rose-400">
+                {websiteReviewSummary.rejectedCount}
+              </p>
+            </div>
+          </div>
+
+          <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-800">
+            {(['ALL', 'PENDING', 'APPROVED', 'REJECTED'] as const).map((status) => (
+              <button
+                key={status}
+                type="button"
+                onClick={() => setWebsiteReviewFilter(status)}
+                className={`px-3 py-1.5 text-xs font-semibold rounded-md cursor-pointer ${
+                  websiteReviewFilter === status
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
+                    : 'text-slate-600 dark:text-slate-400'
+                }`}
+              >
+                {status === 'ALL'
+                  ? `All (${websiteReviews.length})`
+                  : status === 'PENDING'
+                    ? `Pending (${websiteReviewSummary.pendingCount})`
+                    : status === 'APPROVED'
+                      ? `Approved (${websiteReviewSummary.approvedCount})`
+                      : `Rejected (${websiteReviewSummary.rejectedCount})`}
+              </button>
+            ))}
+          </div>
+
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 divide-y divide-slate-200 dark:divide-slate-800">
+            {filteredWebsiteReviews.length === 0 ? (
+              <p className="p-8 text-center text-sm text-slate-500">
+                No website reviews in this status.
+              </p>
+            ) : (
+              filteredWebsiteReviews.map((wr) => (
+                <div
+                  key={wr.id}
+                  className="p-5 flex flex-col lg:flex-row lg:items-start justify-between gap-4"
+                >
+                  <div className="space-y-2 min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <span className="font-bold text-slate-900 dark:text-white">
+                        {wr.student_name}
+                      </span>
+                      {wr.student_email && (
+                        <span className="text-slate-500">({wr.student_email})</span>
+                      )}
+                      {wr.department && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="text-slate-500">{wr.department}</span>
+                        </>
+                      )}
+                      <span aria-hidden="true">·</span>
+                      <span
+                        className={`font-bold ${
+                          wr.moderation_status === 'APPROVED'
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : wr.moderation_status === 'REJECTED'
+                              ? 'text-rose-600 dark:text-rose-400'
+                              : 'text-amber-600 dark:text-amber-400'
+                        }`}
+                      >
+                        {wr.moderation_status}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-3">
+                      <StarRatingDisplay rating={wr.rating} size="sm" />
+                      <span className="text-xs font-mono text-slate-400 tabular-nums">
+                        {(wr.updated_at || wr.created_at).slice(0, 10)}
+                      </span>
+                    </div>
+
+                    <p className="text-sm text-slate-700 dark:text-slate-200">
+                      {wr.feedback_text}
+                    </p>
+                    {wr.suggestions && (
+                      <p className="text-xs text-slate-500">Suggestion: {wr.suggestions}</p>
+                    )}
+                    {wr.moderation_reason && (
+                      <p className="text-xs text-rose-600 dark:text-rose-400">
+                        Moderation Reason: {wr.moderation_reason}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {wr.moderation_status !== 'APPROVED' && (
+                      <button
+                        type="button"
+                        onClick={() => void handleWebsiteReviewModeration(wr.id, 'APPROVED')}
+                        className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white px-3 py-1.5 text-xs font-semibold cursor-pointer"
+                      >
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                        <span>Approve</span>
+                      </button>
+                    )}
+                    {wr.moderation_status !== 'REJECTED' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRejectWebsiteModal(wr);
+                          setRejectWebsiteReason('');
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-amber-400 text-amber-800 dark:text-amber-300 px-3 py-1.5 text-xs font-semibold hover:bg-amber-50 dark:hover:bg-amber-950/30 cursor-pointer"
+                      >
+                        <XCircle className="h-3.5 w-3.5" />
+                        <span>Reject</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteWebsiteReview(wr.id)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-rose-300 dark:border-rose-800 text-rose-700 dark:text-rose-400 px-3 py-1.5 text-xs font-semibold hover:bg-rose-50 dark:hover:bg-rose-950/30 cursor-pointer"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      <span>Delete</span>
+                    </button>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Contact Enquiries Tab */}
+      {tab === 'enquiries' && (
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 text-sm font-bold">
+            Contact Form Enquiries ({contactMessages.length})
+          </div>
+          <div className="divide-y divide-slate-200 dark:divide-slate-800">
+            {contactMessages.length === 0 ? (
+              <p className="p-8 text-center text-sm text-slate-500">No contact enquiries yet.</p>
+            ) : (
+              contactMessages.map((m) => (
+                <div key={m.id} className="p-4 space-y-1 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="font-semibold text-sm text-slate-900 dark:text-white">
+                      {m.subject} · <span className="font-normal text-slate-600 dark:text-slate-400">{m.name} ({m.email})</span>
+                    </p>
+                    <span className="font-mono text-slate-400 tabular-nums">
+                      {m.created_at.slice(0, 10)}
+                    </span>
+                  </div>
+                  <p className="text-sm text-slate-600 dark:text-slate-300">{m.message}</p>
+                </div>
+              ))
+            )}
           </div>
         </div>
       )}
@@ -1586,7 +2317,7 @@ export function AdminDashboard({
                   }}
                   className="rounded-lg bg-emerald-700 text-white px-4 py-2 text-xs font-semibold cursor-pointer"
                 >
-                  Verify Payment & Confirm Ticket
+                  Approve Payment & Confirm Seat
                 </button>
               </div>
             )}
@@ -1662,6 +2393,64 @@ export function AdminDashboard({
                 className="rounded-lg bg-rose-700 hover:bg-rose-800 text-white px-4 py-2 text-xs font-semibold cursor-pointer"
               >
                 Reject & Release Seat
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Website Review Rejection Modal */}
+      {rejectWebsiteModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 backdrop-blur-sm p-4">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleWebsiteReviewModeration(
+                rejectWebsiteModal.id,
+                'REJECTED',
+                rejectWebsiteReason
+              );
+            }}
+            className="w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                Reject Website Review · {rejectWebsiteModal.student_name}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setRejectWebsiteModal(null)}
+                className="p-1 text-slate-500 cursor-pointer"
+                aria-label="Close modal"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Moderation Note (Visible to Student, Optional)
+              </label>
+              <textarea
+                rows={2}
+                value={rejectWebsiteReason}
+                onChange={(e) => setRejectWebsiteReason(e.target.value)}
+                placeholder="e.g. Please provide specific constructive feedback about the platform."
+                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setRejectWebsiteModal(null)}
+                className="rounded-lg border border-slate-300 dark:border-slate-700 px-4 py-2 text-xs font-semibold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="rounded-lg bg-rose-700 hover:bg-rose-800 text-white px-4 py-2 text-xs font-semibold cursor-pointer"
+              >
+                Confirm Rejection
               </button>
             </div>
           </form>

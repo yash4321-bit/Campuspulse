@@ -159,11 +159,14 @@ export interface Registration {
 
 export interface PaymentRecord {
   id: number;
+  payment_submission_id?: string | null;
+  payment_gateway?: string | null;
   registration_id: number;
   event_id: number;
   user_id: number;
   payment_method: 'UPI' | 'BANK_TRANSFER';
   amount: number;
+  event_fee?: number;
   transaction_reference: string;
   proof_filename: string | null;
   proof_mime: string | null;
@@ -184,6 +187,17 @@ export interface PaymentRecord {
   student_email?: string;
   usn?: string;
   department?: string;
+}
+
+export interface PaymentGatewayStatus {
+  mode: 'MANUAL_UPI' | 'RAZORPAY' | 'CASHFREE';
+  manualPhonePeActive: boolean;
+  manualUpiId: string;
+  manualQrAsset: string;
+  razorpayConfigured: boolean;
+  cashfreeConfigured: boolean;
+  razorpayKeyId?: string | null;
+  cashfreeEnv?: 'SANDBOX' | 'PRODUCTION';
 }
 
 export interface LeaderboardEntry {
@@ -258,15 +272,77 @@ export interface FeedbackItem {
   id: number;
   event_id: number;
   event_title?: string;
+  event_date?: string;
+  event_status?: string;
+  event_type?: EventType;
+  category_name?: string;
   student_name?: string;
+  student_email?: string;
   reviewer_name?: string;
   department?: string;
   reviewer_department?: string;
+  reviewer_avatar?: string | null;
   rating: number;
   organization_rating: number;
   comments: string;
   suggestions?: string;
+  moderation_status?: 'APPROVED' | 'HIDDEN';
+  moderation_reason?: string | null;
+  moderated_at?: string | null;
+  is_demo?: number;
   created_at: string;
+  updated_at?: string | null;
+}
+
+export interface EventReviewEligibility {
+  eligible: boolean;
+  eventCompleted: boolean;
+  hasConfirmedRegistration: boolean;
+  hasVerifiedPayment: boolean;
+  hasAttended: boolean;
+  reason?: string;
+}
+
+export interface EventReviewSummary {
+  id: number;
+  title: string;
+  event_date: string;
+  venue: string;
+  status: string;
+  event_type: EventType;
+  registration_fee: number;
+  image_url: string;
+  category_name: string;
+  avg_rating: number | null;
+  review_count: number;
+}
+
+export interface WebsiteReviewItem {
+  id: number;
+  user_id?: number;
+  rating: number;
+  feedback_text: string;
+  suggestions?: string | null;
+  moderation_status?: 'PENDING' | 'APPROVED' | 'REJECTED';
+  moderation_reason?: string | null;
+  moderated_at?: string | null;
+  is_demo?: number;
+  created_at: string;
+  updated_at?: string | null;
+  reviewer_name?: string;
+  reviewer_department?: string | null;
+  reviewer_avatar?: string | null;
+  student_name?: string;
+  student_email?: string;
+  department?: string | null;
+  usn?: string | null;
+  auth_provider?: string;
+}
+
+export interface WebsiteReviewSummary {
+  averageRating: number;
+  totalApproved: number;
+  distribution: Record<1 | 2 | 3 | 4 | 5, number>;
 }
 
 export interface PlatformStats {
@@ -291,6 +367,8 @@ export type AppPage =
   | 'home'
   | 'events'
   | 'event-detail'
+  | 'event-reviews'
+  | 'website-reviews'
   | 'leaderboard'
   | 'winners'
   | 'about'

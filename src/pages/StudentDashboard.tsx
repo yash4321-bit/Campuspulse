@@ -310,7 +310,12 @@ export function StudentDashboard({ onNavigate }: StudentDashboardProps) {
                         <>
                           <span aria-hidden="true">·</span>
                           <span className="font-semibold text-slate-700 dark:text-slate-200">
-                            Payment: {reg.payment_status}
+                            Payment:{' '}
+                            {reg.payment_status === 'SUBMITTED'
+                              ? 'Pending Verification'
+                              : reg.payment_status === 'VERIFIED'
+                                ? 'Approved'
+                                : reg.payment_status}
                           </span>
                         </>
                       )}
@@ -336,7 +341,9 @@ export function StudentDashboard({ onNavigate }: StudentDashboardProps) {
                     {reg.payment_status === 'SUBMITTED' && (
                       <p className="text-xs text-violet-700 dark:text-violet-300 flex items-center gap-1">
                         <Hourglass className="h-3.5 w-3.5" />
-                        <span>Payment proof submitted; awaiting Admin verification to unlock QR ticket.</span>
+                        <span>
+                          Pending Verification — Admin is checking your UTR in the payment account before confirming your seat and QR ticket.
+                        </span>
                       </p>
                     )}
                   </div>
@@ -403,8 +410,8 @@ export function StudentDashboard({ onNavigate }: StudentDashboardProps) {
               className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-semibold"
             >
               <option value="ALL">All Payments</option>
-              <option value="SUBMITTED">Submitted for Verification</option>
-              <option value="VERIFIED">Verified</option>
+              <option value="SUBMITTED">Pending Verification</option>
+              <option value="VERIFIED">Approved</option>
               <option value="REJECTED">Rejected</option>
               <option value="REFUNDED">Refunded</option>
             </select>
@@ -439,16 +446,23 @@ export function StudentDashboard({ onNavigate }: StudentDashboardProps) {
                         }`}
                       >
                         {p.verification_status === 'SUBMITTED'
-                          ? 'Awaiting Admin Verification'
-                          : p.verification_status}
+                          ? 'Pending Verification'
+                          : p.verification_status === 'VERIFIED'
+                            ? 'Approved'
+                            : p.verification_status}
                       </span>
+                      {p.payment_submission_id && (
+                        <span className="font-mono font-semibold text-violet-700 dark:text-violet-400">
+                          {p.payment_submission_id}
+                        </span>
+                      )}
                       <span className="font-mono text-slate-500">{p.registration_code}</span>
                       <span aria-hidden="true">·</span>
                       <span className="font-mono font-bold text-slate-900 dark:text-white">
                         Rs. {p.amount}
                       </span>
                       <span aria-hidden="true">·</span>
-                      <span>{p.payment_method === 'UPI' ? 'UPI' : 'Bank Transfer'}</span>
+                      <span>{p.payment_method === 'UPI' ? 'PhonePe / UPI' : 'Bank Transfer'}</span>
                     </div>
 
                     <h3 className="font-display text-base font-bold text-slate-900 dark:text-white">
@@ -457,6 +471,7 @@ export function StudentDashboard({ onNavigate }: StudentDashboardProps) {
 
                     <p className="text-xs text-slate-500 font-mono">
                       UTR / Reference: {p.transaction_reference} · Submitted: {p.submitted_at}
+                      {p.proof_filename ? ' · Screenshot attached' : ' · UTR only'}
                     </p>
 
                     {p.verification_status === 'REJECTED' && p.rejection_reason && (

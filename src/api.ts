@@ -14,6 +14,7 @@ export function getAuthToken(): string | null {
 
 export async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
   const headers = new Headers(options.headers || {});
+  headers.set('X-Requested-With', 'CampusPulse');
   if (!headers.has('Content-Type') && options.body && typeof options.body === 'string') {
     headers.set('Content-Type', 'application/json');
   }
@@ -21,7 +22,11 @@ export async function apiFetch<T>(url: string, options: RequestInit = {}): Promi
     headers.set('Authorization', `Bearer ${inMemoryToken}`);
   }
 
-  const res = await fetch(url, { ...options, headers });
+  const res = await fetch(url, {
+    ...options,
+    headers,
+    credentials: 'same-origin',
+  });
   const contentType = res.headers.get('content-type') || '';
   if (contentType.includes('application/json')) {
     const data = await res.json();
@@ -38,10 +43,11 @@ export async function apiFetch<T>(url: string, options: RequestInit = {}): Promi
 
 export async function downloadProtectedFile(url: string, filename: string): Promise<void> {
   const headers = new Headers();
+  headers.set('X-Requested-With', 'CampusPulse');
   if (inMemoryToken) {
     headers.set('Authorization', `Bearer ${inMemoryToken}`);
   }
-  const res = await fetch(url, { headers });
+  const res = await fetch(url, { headers, credentials: 'same-origin' });
   if (!res.ok) {
     throw new Error('Failed to export report.');
   }
@@ -58,10 +64,11 @@ export async function downloadProtectedFile(url: string, filename: string): Prom
 
 export async function fetchProtectedObjectUrl(url: string): Promise<string> {
   const headers = new Headers();
+  headers.set('X-Requested-With', 'CampusPulse');
   if (inMemoryToken) {
     headers.set('Authorization', `Bearer ${inMemoryToken}`);
   }
-  const res = await fetch(url, { headers });
+  const res = await fetch(url, { headers, credentials: 'same-origin' });
   if (!res.ok) {
     throw new Error('Unable to load protected attachment.');
   }
@@ -168,15 +175,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [unreadNotifications, setUnreadNotifications] = useState(0);
 
   const refreshNotifications = useCallback(async () => {
-    if (!getAuthToken()) {
-      setUnreadNotifications(0);
-      return;
-    }
     try {
       const data = await apiFetch<{ unreadCount: number }>('/api/notifications');
       setUnreadNotifications(data.unreadCount || 0);
     } catch {
-      // ignore
+      // ignore if unauthenticated
     }
   }, []);
 
@@ -190,34 +193,52 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   );
 
   const refreshUser = useCallback(async () => {
-    if (!getAuthToken()) return;
     try {
-      const data = await apiFetch<{ user: User }>('/api/auth/me');
-      setUser(data.user);
-      await refreshNotifications();
+      const data = await apiFetch<{ authenticated: boolean; user: User | null }>('/api/auth/session');
+      if (data.authenticated && data.user) {
+        setUser(data.user);
+        await refreshNotifications();
+      } else {
+        setAuthToken(null);
+        setUser(null);
+        setUnreadNotifications(0);
+      }
     } catch {
-      setAuthToken(null);
-      setUser(null);
+      // ignore transient error
     }
   }, [refreshNotifications]);
 
   const logout = useCallback(async () => {
     try {
-      if (getAuthToken()) {
-        await apiFetch('/api/auth/logout', { method: 'POST' });
-      }
+      await apiFetch('/api/auth/logout', { method: 'POST' });
     } catch {
       // ignore
     } finally {
+      try {
+        (
+          window as unknown as {
+            google?: { accounts?: { id?: { disableAutoSelect?: () => void } } };
+          }
+        ).google?.accounts?.id?.disableAutoSelect?.();
+      } catch {
+        // ignore
+      }
       setAuthToken(null);
       setUser(null);
       setUnreadNotifications(0);
     }
   }, []);
 
+  // Restore active session on initial load via HttpOnly session cookie
+  useEffect(() => {
+    void refreshUser();
+  }, [refreshUser]);
+
   useEffect(() => {
     if (user) {
       void refreshNotifications();
+    } else {
+      setUnreadNotifications(0);
     }
   }, [user, refreshNotifications]);
 

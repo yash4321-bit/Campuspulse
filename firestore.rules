@@ -1,0 +1,531 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // 1. Global Safety Net (Default-Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Global Security Primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isEmailVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isEmailVerified() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isEmailVerified() && (
+        request.auth.token.email == 'yashkilladi@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isOptionalString(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    // 3. Entity Validation Blueprints (Anti-Update-Gap)
+    function isValidUser(data) {
+      return data.keys().hasAll([
+        'uid', 'name', 'email', 'role', 'organizerApproved', 'authProvider', 'isActive', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'uid', 'name', 'email', 'role', 'organizerApproved', 'usn', 'department', 'semester',
+        'phone', 'avatarUrl', 'authProvider', 'isActive', 'createdAt', 'updatedAt'
+      ]) &&
+      isValidId(data.uid) &&
+      data.name is string && data.name.size() >= 2 && data.name.size() <= 120 &&
+      data.email is string && data.email.size() >= 5 && data.email.size() <= 160 &&
+      data.role in ['STUDENT', 'ORGANIZER', 'ADMIN'] &&
+      data.organizerApproved is bool &&
+      data.authProvider in ['google', 'local', 'firebase'] &&
+      data.isActive is bool &&
+      isOptionalString(data, 'usn', 32) &&
+      isOptionalString(data, 'department', 120) &&
+      isOptionalString(data, 'semester', 32) &&
+      isOptionalString(data, 'phone', 24) &&
+      isOptionalString(data, 'avatarUrl', 512) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidAdminRole(data) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt']) &&
+      data.keys().hasOnly(['uid', 'email', 'createdAt']) &&
+      isValidId(data.uid) &&
+      data.email is string && data.email.size() >= 5 && data.email.size() <= 160 &&
+      data.createdAt is timestamp;
+    }
+
+    function isValidEvent(data) {
+      return data.keys().hasAll([
+        'eventId', 'title', 'slug', 'description', 'categoryName', 'organizerUid',
+        'eventDate', 'venue', 'registrationDeadline', 'eventType', 'registrationFee',
+        'maxParticipants', 'unlimitedCapacity', 'confirmedCount', 'participationType',
+        'eligibility', 'status', 'approvalStatus', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'eventId', 'title', 'slug', 'description', 'imageUrl', 'categoryId', 'categoryName',
+        'organizerUid', 'eventDate', 'startTime', 'endTime', 'venue', 'registrationDeadline',
+        'eventType', 'registrationFee', 'maxParticipants', 'unlimitedCapacity', 'confirmedCount',
+        'participationType', 'minTeamSize', 'maxTeamSize', 'eligibility', 'rules', 'contactInfo',
+        'status', 'approvalStatus', 'paymentUpiId', 'isFeatured', 'createdAt', 'updatedAt'
+      ]) &&
+      data.eventId is int && data.eventId >= 1 &&
+      data.title is string && data.title.size() >= 3 && data.title.size() <= 180 &&
+      data.slug is string && data.slug.size() >= 3 && data.slug.size() <= 200 &&
+      data.description is string && data.description.size() >= 10 && data.description.size() <= 4000 &&
+      data.categoryName is string && data.categoryName.size() >= 2 && data.categoryName.size() <= 100 &&
+      isValidId(data.organizerUid) &&
+      data.eventDate is string && data.eventDate.size() == 10 &&
+      data.venue is string && data.venue.size() >= 2 && data.venue.size() <= 200 &&
+      data.registrationDeadline is string && data.registrationDeadline.size() == 10 &&
+      data.eventType in ['FREE', 'PAID'] &&
+      data.registrationFee is number && data.registrationFee >= 0 &&
+      data.maxParticipants is int && data.maxParticipants >= 0 &&
+      data.unlimitedCapacity is bool &&
+      data.confirmedCount is int && data.confirmedCount >= 0 &&
+      data.participationType in ['INDIVIDUAL', 'TEAM', 'BOTH'] &&
+      data.eligibility is string && data.eligibility.size() <= 500 &&
+      data.status in ['Upcoming', 'Registration Open', 'Registration Closed', 'Ongoing', 'Completed', 'Cancelled'] &&
+      data.approvalStatus in ['APPROVED', 'PENDING', 'REJECTED'] &&
+      isOptionalString(data, 'imageUrl', 512) &&
+      isOptionalString(data, 'startTime', 16) &&
+      isOptionalString(data, 'endTime', 16) &&
+      isOptionalString(data, 'rules', 2000) &&
+      isOptionalString(data, 'contactInfo', 120) &&
+      isOptionalString(data, 'paymentUpiId', 100) &&
+      (!('categoryId' in data) || (data.categoryId is int && data.categoryId >= 1)) &&
+      (!('minTeamSize' in data) || (data.minTeamSize is int && data.minTeamSize >= 1)) &&
+      (!('maxTeamSize' in data) || (data.maxTeamSize is int && data.maxTeamSize >= 1 && data.maxTeamSize <= 12)) &&
+      (!('isFeatured' in data) || data.isFeatured is bool) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidTeamMemberItem(member) {
+      return member is map &&
+      member.keys().hasAll(['memberName', 'memberUsn']) &&
+      member.keys().hasOnly(['memberName', 'memberUsn', 'memberEmail', 'memberDepartment']) &&
+      member.memberName is string && member.memberName.size() >= 1 && member.memberName.size() <= 120 &&
+      member.memberUsn is string && member.memberUsn.size() >= 3 && member.memberUsn.size() <= 32 &&
+      isOptionalString(member, 'memberEmail', 160) &&
+      isOptionalString(member, 'memberDepartment', 120);
+    }
+
+    function isValidRegistration(data) {
+      return data.keys().hasAll([
+        'registrationCode', 'qrPayload', 'eventId', 'eventTitle', 'eventType', 'registrationFee',
+        'userId', 'studentName', 'usn', 'email', 'department', 'semester', 'phone',
+        'participationMode', 'teamSize', 'teamMembers', 'status', 'paymentStatus',
+        'attendanceMarked', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'registrationCode', 'qrPayload', 'eventId', 'eventTitle', 'eventType', 'registrationFee',
+        'userId', 'studentName', 'usn', 'email', 'department', 'semester', 'phone',
+        'participationMode', 'teamName', 'teamLeader', 'teamSize', 'teamMembers',
+        'status', 'paymentStatus', 'attendanceMarked', 'createdAt', 'updatedAt'
+      ]) &&
+      data.registrationCode is string && data.registrationCode.size() >= 6 && data.registrationCode.size() <= 40 && data.registrationCode.matches('^[A-Z0-9\\-]+$') &&
+      data.qrPayload is string && data.qrPayload.size() >= 4 && data.qrPayload.size() <= 300 &&
+      isValidId(data.eventId) &&
+      data.eventTitle is string && data.eventTitle.size() >= 2 && data.eventTitle.size() <= 180 &&
+      data.eventType in ['FREE', 'PAID'] &&
+      data.registrationFee is number && data.registrationFee >= 0 &&
+      isValidId(data.userId) &&
+      data.studentName is string && data.studentName.size() >= 2 && data.studentName.size() <= 120 &&
+      data.usn is string && data.usn.size() >= 5 && data.usn.size() <= 32 &&
+      data.email is string && data.email.size() >= 5 && data.email.size() <= 160 &&
+      data.department is string && data.department.size() >= 2 && data.department.size() <= 120 &&
+      data.semester is string && data.semester.size() >= 1 && data.semester.size() <= 32 &&
+      data.phone is string && data.phone.size() >= 8 && data.phone.size() <= 24 &&
+      data.participationMode in ['INDIVIDUAL', 'TEAM'] &&
+      data.teamSize is int && data.teamSize >= 1 && data.teamSize <= 12 &&
+      data.teamMembers is list && data.teamMembers.size() <= 8 &&
+      (data.teamMembers.size() == 0 || isValidTeamMemberItem(data.teamMembers[0])) &&
+      isOptionalString(data, 'teamName', 100) &&
+      isOptionalString(data, 'teamLeader', 120) &&
+      data.status in ['PENDING', 'APPROVED', 'CONFIRMED', 'REJECTED', 'CANCELLED', 'WAITLISTED'] &&
+      data.paymentStatus in ['NOT_REQUIRED', 'PENDING_PAYMENT', 'SUBMITTED', 'VERIFIED', 'REJECTED', 'REFUNDED'] &&
+      data.attendanceMarked is bool &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidPayment(data) {
+      return data.keys().hasAll([
+        'paymentSubmissionId', 'registrationId', 'registrationCode', 'eventId', 'eventTitle',
+        'userId', 'studentName', 'studentEmail', 'paymentMethod', 'paymentGateway',
+        'amount', 'transactionReference', 'verificationStatus', 'submittedAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'paymentSubmissionId', 'registrationId', 'registrationCode', 'eventId', 'eventTitle',
+        'userId', 'studentName', 'studentEmail', 'paymentMethod', 'paymentGateway',
+        'amount', 'transactionReference', 'verificationStatus', 'rejectionReason', 'adminNotes',
+        'verifiedByUid', 'submittedAt', 'updatedAt'
+      ]) &&
+      data.paymentSubmissionId is string && data.paymentSubmissionId.size() >= 6 && data.paymentSubmissionId.size() <= 48 && data.paymentSubmissionId.matches('^[A-Z0-9\\-]+$') &&
+      isValidId(data.registrationId) &&
+      data.registrationCode is string && data.registrationCode.size() >= 4 && data.registrationCode.size() <= 40 &&
+      isValidId(data.eventId) &&
+      data.eventTitle is string && data.eventTitle.size() >= 2 && data.eventTitle.size() <= 180 &&
+      isValidId(data.userId) &&
+      data.studentName is string && data.studentName.size() >= 2 && data.studentName.size() <= 120 &&
+      data.studentEmail is string && data.studentEmail.size() >= 5 && data.studentEmail.size() <= 160 &&
+      data.paymentMethod in ['UPI', 'BANK_TRANSFER'] &&
+      data.paymentGateway in ['MANUAL_PHONEPE_UPI', 'RAZORPAY', 'CASHFREE'] &&
+      data.amount is number && data.amount > 0 &&
+      data.transactionReference is string && data.transactionReference.size() >= 6 && data.transactionReference.size() <= 64 &&
+      data.verificationStatus in ['SUBMITTED', 'VERIFIED', 'REJECTED', 'REFUNDED'] &&
+      isOptionalString(data, 'rejectionReason', 400) &&
+      isOptionalString(data, 'adminNotes', 400) &&
+      isOptionalString(data, 'verifiedByUid', 128) &&
+      data.submittedAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidEventReview(data) {
+      return data.keys().hasAll([
+        'eventId', 'eventTitle', 'registrationId', 'userId', 'reviewerName',
+        'rating', 'organizationRating', 'comments', 'moderationStatus', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'eventId', 'eventTitle', 'registrationId', 'userId', 'reviewerName',
+        'reviewerDepartment', 'reviewerAvatar', 'rating', 'organizationRating',
+        'comments', 'suggestions', 'moderationStatus', 'moderationReason', 'createdAt', 'updatedAt'
+      ]) &&
+      isValidId(data.eventId) &&
+      data.eventTitle is string && data.eventTitle.size() >= 2 && data.eventTitle.size() <= 180 &&
+      isValidId(data.registrationId) &&
+      isValidId(data.userId) &&
+      data.reviewerName is string && data.reviewerName.size() >= 2 && data.reviewerName.size() <= 120 &&
+      isOptionalString(data, 'reviewerDepartment', 120) &&
+      isOptionalString(data, 'reviewerAvatar', 512) &&
+      data.rating is int && data.rating >= 1 && data.rating <= 5 &&
+      data.organizationRating is int && data.organizationRating >= 1 && data.organizationRating <= 5 &&
+      data.comments is string && data.comments.size() >= 5 && data.comments.size() <= 1500 &&
+      isOptionalString(data, 'suggestions', 600) &&
+      data.moderationStatus in ['APPROVED', 'HIDDEN'] &&
+      isOptionalString(data, 'moderationReason', 300) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidWebsiteReview(data) {
+      return data.keys().hasAll([
+        'userId', 'reviewerName', 'rating', 'feedbackText', 'moderationStatus', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'userId', 'reviewerName', 'reviewerDepartment', 'reviewerAvatar',
+        'rating', 'feedbackText', 'suggestions', 'moderationStatus', 'moderationReason', 'createdAt', 'updatedAt'
+      ]) &&
+      isValidId(data.userId) &&
+      data.reviewerName is string && data.reviewerName.size() >= 2 && data.reviewerName.size() <= 120 &&
+      isOptionalString(data, 'reviewerDepartment', 120) &&
+      isOptionalString(data, 'reviewerAvatar', 512) &&
+      data.rating is int && data.rating >= 1 && data.rating <= 5 &&
+      data.feedbackText is string && data.feedbackText.size() >= 5 && data.feedbackText.size() <= 1500 &&
+      isOptionalString(data, 'suggestions', 600) &&
+      data.moderationStatus in ['PENDING', 'APPROVED', 'REJECTED'] &&
+      isOptionalString(data, 'moderationReason', 300) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    // 4. Collection Security Rules
+
+    // Startup Connectivity Check (get only; no list or write)
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
+    }
+
+    // Trusted Admin Lookup Collection (read own or admin; write admin only)
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidId(userId) && isValidAdminRole(incoming()) &&
+        incoming().uid == userId && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isAdmin() && isValidId(userId);
+    }
+
+    // Users Collection (PII strictly restricted to Owner or Admin)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin() || (isEmailVerified() && existing().uid == request.auth.uid);
+      allow create: if isOwner(userId) &&
+        isValidId(userId) &&
+        isValidUser(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        incoming().email == request.auth.token.email &&
+        incoming().role == 'STUDENT' &&
+        incoming().organizerApproved == true &&
+        incoming().isActive == true &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isEmailVerified() &&
+        isValidId(userId) &&
+        isValidUser(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (
+            isOwner(userId) &&
+            incoming().role == existing().role &&
+            incoming().organizerApproved == existing().organizerApproved &&
+            incoming().isActive == existing().isActive &&
+            incoming().email == existing().email &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'usn', 'department', 'semester', 'phone', 'avatarUrl', 'authProvider', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(userId);
+    }
+
+    // Events Catalog (Approved events publicly discoverable; mutations Admin only)
+    match /events/{eventId} {
+      allow get: if isValidId(eventId) && (
+        existing().approvalStatus == 'APPROVED' ||
+        isAdmin() ||
+        (isEmailVerified() && existing().organizerUid == request.auth.uid)
+      );
+      allow list: if existing().approvalStatus == 'APPROVED' ||
+        isAdmin() ||
+        (isEmailVerified() && existing().organizerUid == request.auth.uid);
+      allow create: if isAdmin() &&
+        isValidId(eventId) &&
+        isValidEvent(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isAdmin() &&
+        isValidId(eventId) &&
+        isValidEvent(incoming()) &&
+        incoming().eventId == existing().eventId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(eventId);
+    }
+
+    // Registrations Collection (Unique doc ID ev_<eventId>_<userId> blocks duplicates)
+    match /registrations/{registrationId} {
+      allow get: if isValidId(registrationId) && isEmailVerified() && (
+        existing().userId == request.auth.uid || isAdmin()
+      );
+      allow list: if isEmailVerified() && (
+        existing().userId == request.auth.uid || isAdmin()
+      );
+      allow create: if isEmailVerified() &&
+        isValidId(registrationId) &&
+        isValidRegistration(incoming()) &&
+        incoming().userId == request.auth.uid &&
+        incoming().email == request.auth.token.email &&
+        registrationId == ('ev_' + incoming().eventId + '_' + request.auth.uid) &&
+        incoming().attendanceMarked == false &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        exists(/databases/$(database)/documents/events/$(incoming().eventId)) &&
+        (
+          get(/databases/$(database)/documents/events/$(incoming().eventId)).data.approvalStatus == 'APPROVED' &&
+          (
+            get(/databases/$(database)/documents/events/$(incoming().eventId)).data.status == 'Registration Open' ||
+            get(/databases/$(database)/documents/events/$(incoming().eventId)).data.status == 'Upcoming'
+          ) &&
+          (
+            (
+              get(/databases/$(database)/documents/events/$(incoming().eventId)).data.eventType == 'FREE' &&
+              incoming().eventType == 'FREE' &&
+              incoming().registrationFee == 0 &&
+              incoming().status == 'CONFIRMED' &&
+              incoming().paymentStatus == 'NOT_REQUIRED'
+            ) ||
+            (
+              get(/databases/$(database)/documents/events/$(incoming().eventId)).data.eventType == 'PAID' &&
+              incoming().eventType == 'PAID' &&
+              incoming().registrationFee == get(/databases/$(database)/documents/events/$(incoming().eventId)).data.registrationFee &&
+              incoming().status == 'PENDING' &&
+              incoming().paymentStatus == 'PENDING_PAYMENT'
+            ) ||
+            (
+              incoming().status == 'WAITLISTED' &&
+              incoming().paymentStatus == 'NOT_REQUIRED'
+            )
+          )
+        );
+      allow update: if isEmailVerified() &&
+        isValidId(registrationId) &&
+        isValidRegistration(incoming()) &&
+        incoming().userId == existing().userId &&
+        incoming().eventId == existing().eventId &&
+        incoming().registrationCode == existing().registrationCode &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (
+            existing().userId == request.auth.uid &&
+            existing().attendanceMarked == false &&
+            !(existing().status in ['CANCELLED', 'REJECTED']) && (
+              (
+                incoming().status == 'CANCELLED' &&
+                incoming().paymentStatus == existing().paymentStatus &&
+                incoming().attendanceMarked == false &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+              ) ||
+              (
+                existing().eventType == 'PAID' &&
+                existing().status == 'PENDING' &&
+                existing().paymentStatus in ['PENDING_PAYMENT', 'REJECTED'] &&
+                incoming().status == 'PENDING' &&
+                incoming().paymentStatus == 'SUBMITTED' &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['paymentStatus', 'updatedAt'])
+              )
+            )
+          )
+        );
+      allow delete: if isAdmin() && isValidId(registrationId);
+    }
+
+    // Payments Collection (Manual QR stays SUBMITTED until Admin verifies; gateway VERIFIED is server/admin only)
+    match /payments/{paymentId} {
+      allow get: if isValidId(paymentId) && isEmailVerified() && (
+        existing().userId == request.auth.uid || isAdmin()
+      );
+      allow list: if isEmailVerified() && (
+        existing().userId == request.auth.uid || isAdmin()
+      );
+      allow create: if isEmailVerified() &&
+        isValidId(paymentId) &&
+        isValidPayment(incoming()) &&
+        incoming().userId == request.auth.uid &&
+        incoming().studentEmail == request.auth.token.email &&
+        incoming().paymentGateway == 'MANUAL_PHONEPE_UPI' &&
+        incoming().verificationStatus == 'SUBMITTED' &&
+        !('verifiedByUid' in incoming()) &&
+        !('rejectionReason' in incoming()) &&
+        incoming().submittedAt == request.time &&
+        incoming().updatedAt == request.time &&
+        exists(/databases/$(database)/documents/registrations/$(incoming().registrationId)) &&
+        exists(/databases/$(database)/documents/events/$(incoming().eventId)) &&
+        get(/databases/$(database)/documents/registrations/$(incoming().registrationId)).data.userId == request.auth.uid &&
+        get(/databases/$(database)/documents/registrations/$(incoming().registrationId)).data.eventId == incoming().eventId &&
+        get(/databases/$(database)/documents/events/$(incoming().eventId)).data.eventType == 'PAID' &&
+        incoming().amount == get(/databases/$(database)/documents/events/$(incoming().eventId)).data.registrationFee;
+      allow update: if isAdmin() &&
+        isValidId(paymentId) &&
+        isValidPayment(incoming()) &&
+        incoming().userId == existing().userId &&
+        incoming().registrationId == existing().registrationId &&
+        incoming().eventId == existing().eventId &&
+        incoming().paymentSubmissionId == existing().paymentSubmissionId &&
+        incoming().submittedAt == existing().submittedAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(paymentId);
+    }
+
+    // System 1: Event-Wise Reviews (1 per confirmed & attended student on Completed event)
+    match /event_reviews/{reviewId} {
+      allow get: if isValidId(reviewId) && (
+        existing().moderationStatus == 'APPROVED' ||
+        isAdmin() ||
+        (isEmailVerified() && existing().userId == request.auth.uid)
+      );
+      allow list: if existing().moderationStatus == 'APPROVED' ||
+        isAdmin() ||
+        (isEmailVerified() && existing().userId == request.auth.uid);
+      allow create: if isEmailVerified() &&
+        isValidId(reviewId) &&
+        isValidEventReview(incoming()) &&
+        incoming().userId == request.auth.uid &&
+        reviewId == ('ev_' + incoming().eventId + '_' + request.auth.uid) &&
+        incoming().moderationStatus == 'APPROVED' &&
+        !('moderationReason' in incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        exists(/databases/$(database)/documents/events/$(incoming().eventId)) &&
+        exists(/databases/$(database)/documents/registrations/$(incoming().registrationId)) &&
+        get(/databases/$(database)/documents/events/$(incoming().eventId)).data.status == 'Completed' &&
+        get(/databases/$(database)/documents/registrations/$(incoming().registrationId)).data.userId == request.auth.uid &&
+        get(/databases/$(database)/documents/registrations/$(incoming().registrationId)).data.eventId == incoming().eventId &&
+        get(/databases/$(database)/documents/registrations/$(incoming().registrationId)).data.status in ['CONFIRMED', 'APPROVED'] &&
+        get(/databases/$(database)/documents/registrations/$(incoming().registrationId)).data.attendanceMarked == true;
+      allow update: if isEmailVerified() &&
+        isValidId(reviewId) &&
+        isValidEventReview(incoming()) &&
+        incoming().userId == existing().userId &&
+        incoming().eventId == existing().eventId &&
+        incoming().registrationId == existing().registrationId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (
+            existing().userId == request.auth.uid &&
+            existing().moderationStatus == 'APPROVED' &&
+            incoming().moderationStatus == 'APPROVED' &&
+            get(/databases/$(database)/documents/events/$(existing().eventId)).data.status == 'Completed' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'rating', 'organizationRating', 'comments', 'suggestions', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(reviewId);
+    }
+
+    // System 2: Website-Wise Reviews (1 per Google account; starts PENDING until Admin approves)
+    match /website_reviews/{reviewId} {
+      allow get: if isValidId(reviewId) && (
+        existing().moderationStatus == 'APPROVED' ||
+        isAdmin() ||
+        (isEmailVerified() && existing().userId == request.auth.uid)
+      );
+      allow list: if existing().moderationStatus == 'APPROVED' ||
+        isAdmin() ||
+        (isEmailVerified() && existing().userId == request.auth.uid);
+      allow create: if isEmailVerified() &&
+        isValidId(reviewId) &&
+        isValidWebsiteReview(incoming()) &&
+        incoming().userId == request.auth.uid &&
+        reviewId == request.auth.uid &&
+        incoming().moderationStatus == 'PENDING' &&
+        !('moderationReason' in incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isEmailVerified() &&
+        isValidId(reviewId) &&
+        isValidWebsiteReview(incoming()) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (
+            existing().userId == request.auth.uid &&
+            incoming().moderationStatus == 'PENDING' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'rating', 'feedbackText', 'suggestions', 'moderationStatus', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(reviewId);
+    }
+  }
+}

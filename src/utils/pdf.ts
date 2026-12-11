@@ -107,12 +107,19 @@ export async function downloadPaymentReceiptPdf(payment: PaymentRecord): Promise
 
   let y = 68;
   const rows: Array<[string, string]> = [
+    [
+      'Submission ID',
+      payment.payment_submission_id || `CP-PAY-${String(payment.id).padStart(6, '0')}`,
+    ],
     ['Registration ID', payment.registration_code || `#${payment.registration_id}`],
     ['Event Name', payment.event_title || 'Campus Event'],
     ['Event Date', payment.event_date || '—'],
     ['Participant', payment.student_name || 'Student'],
     ['USN & Dept', `${payment.usn || '—'} · ${payment.department || '—'}`],
-    ['Payment Method', payment.payment_method === 'UPI' ? 'UPI Transfer' : 'Bank Transfer (NEFT/IMPS)'],
+    [
+      'Payment Method',
+      payment.payment_method === 'UPI' ? 'PhonePe / UPI Transfer' : 'Bank Transfer (NEFT/IMPS)',
+    ],
     ['UTR / Reference', payment.transaction_reference],
     ['Amount Paid', `Rs. ${payment.amount.toFixed(2)}`],
     ['Verified At', payment.verified_at || payment.submitted_at],

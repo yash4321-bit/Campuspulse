@@ -1,15 +1,28 @@
-import { useCallback, useEffect, useState } from 'react';
-import { Bell, Menu, MessageCircle, Moon, Sun, User as UserIcon, X } from 'lucide-react';
-import { AuthProvider, ToastProvider, apiFetch, useAuth } from './api.ts';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  Bell,
+  ChevronDown,
+  LayoutDashboard,
+  LogOut,
+  Menu,
+  MessageCircle,
+  Moon,
+  ShieldCheck,
+  Sun,
+  X,
+} from 'lucide-react';
+import { AuthProvider, ToastProvider, apiFetch, useAuth, useToast } from './api.ts';
 import { AboutContactPage } from './pages/AboutContactPage.tsx';
 import { AdminDashboard } from './pages/AdminDashboard.tsx';
 import { AuthPage } from './pages/AuthPage.tsx';
 import { EventDetailPage } from './pages/EventDetailPage.tsx';
+import { EventReviewsPage } from './pages/EventReviewsPage.tsx';
 import { ExploreEventsPage } from './pages/ExploreEventsPage.tsx';
 import { HomePage } from './pages/HomePage.tsx';
 import { LeaderboardPage } from './pages/LeaderboardPage.tsx';
 import { OrganizerDashboard } from './pages/OrganizerDashboard.tsx';
 import { StudentDashboard } from './pages/StudentDashboard.tsx';
+import { WebsiteReviewsPage } from './pages/WebsiteReviewsPage.tsx';
 import { WinnersPage } from './pages/WinnersPage.tsx';
 import type { AppPage, CampusEvent, Category, PlatformStats, WinnerRecord } from './types.ts';
 
@@ -17,7 +30,8 @@ const WHATSAPP_URL =
   'https://wa.me/919036341673?text=Hello%2C%20I%20would%20like%20to%20enquire%20about%20college%20events%20and%20registrations.';
 
 function CampusPulseShell() {
-  const { user, unreadNotifications } = useAuth();
+  const { user, unreadNotifications, logout } = useAuth();
+  const { pushToast } = useToast();
   const [page, setPage] = useState<AppPage>('home');
   const [selectedEventId, setSelectedEventId] = useState<number | null>(null);
   const [redirectEventId, setRedirectEventId] = useState<number | null>(null);
@@ -25,7 +39,9 @@ function CampusPulseShell() {
   const [initialEventType, setInitialEventType] = useState<'ALL' | 'FREE' | 'PAID'>('ALL');
   const [openCalendar, setOpenCalendar] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const [isDark, setIsDark] = useState(false);
+  const profileMenuRef = useRef<HTMLDivElement | null>(null);
 
   const [stats, setStats] = useState<PlatformStats | null>(null);
   const [events, setEvents] = useState<CampusEvent[]>([]);
@@ -57,6 +73,23 @@ function CampusPulseShell() {
     document.documentElement.classList.toggle('dark', isDark);
   }, [isDark]);
 
+  useEffect(() => {
+    const onPointerDown = (e: MouseEvent) => {
+      if (profileMenuRef.current && !profileMenuRef.current.contains(e.target as Node)) {
+        setProfileMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setProfileMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, []);
+
   const navigate = useCallback(
     (
       nextPage: AppPage,
@@ -77,10 +110,18 @@ function CampusPulseShell() {
       setOpenCalendar(Boolean(opts?.openCalendar));
       setPage(nextPage);
       setMobileNavOpen(false);
+      setProfileMenuOpen(false);
       window.scrollTo({ top: 0, behavior: 'smooth' });
     },
     []
   );
+
+  const handleLogout = async () => {
+    setProfileMenuOpen(false);
+    await logout();
+    pushToast('Signed out of CampusPulse.', 'info');
+    navigate('home');
+  };
 
   const navItems: Array<{
     key: string;
@@ -92,6 +133,8 @@ function CampusPulseShell() {
     { key: 'events-all', label: 'All Events', page: 'events', eventType: 'ALL' },
     { key: 'events-free', label: 'Free Events', page: 'events', eventType: 'FREE' },
     { key: 'events-paid', label: 'Paid Events', page: 'events', eventType: 'PAID' },
+    { key: 'event-reviews', label: 'Event Reviews', page: 'event-reviews' },
+    { key: 'website-reviews', label: 'Website Reviews', page: 'website-reviews' },
     { key: 'leaderboard', label: 'Leaderboard', page: 'leaderboard' },
     { key: 'winners', label: 'Winners', page: 'winners' },
     { key: 'about', label: 'About', page: 'about' },
@@ -109,7 +152,7 @@ function CampusPulseShell() {
     <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
       {/* Top Bar: 3 clean zones separated by gap-8 */}
       <header className="sticky top-0 z-40 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-950/95 backdrop-blur-md">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-6">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-4">
           {/* Zone 1: Wordmark */}
           <button
             type="button"
@@ -120,7 +163,7 @@ function CampusPulseShell() {
           </button>
 
           {/* Zone 2: Single-line navigation */}
-          <nav className="hidden lg:flex items-center gap-5 text-sm font-medium text-slate-600 dark:text-slate-300">
+          <nav className="hidden lg:flex items-center gap-3.5 xl:gap-5 text-[13px] xl:text-sm font-medium text-slate-600 dark:text-slate-300">
             {navItems.map((item) => (
               <button
                 key={item.key}
@@ -151,20 +194,96 @@ function CampusPulseShell() {
             </button>
 
             {user ? (
-              <button
-                type="button"
-                onClick={() => navigate('dashboard')}
-                className="inline-flex items-center gap-2 rounded-lg bg-slate-900 dark:bg-white text-white dark:text-slate-900 px-3.5 py-2 text-xs font-semibold hover:opacity-90 cursor-pointer whitespace-nowrap shrink-0"
-              >
-                <UserIcon className="h-3.5 w-3.5" />
-                <span className="max-w-[120px] truncate">{user.name}</span>
-                {unreadNotifications > 0 && (
-                  <span className="inline-flex items-center gap-0.5 text-violet-300 dark:text-violet-700 font-mono">
-                    <Bell className="h-3 w-3" />
-                    {unreadNotifications}
-                  </span>
+              <div ref={profileMenuRef} className="relative">
+                <button
+                  type="button"
+                  onClick={() => setProfileMenuOpen((v) => !v)}
+                  aria-expanded={profileMenuOpen}
+                  aria-haspopup="menu"
+                  className="inline-flex items-center gap-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-900 dark:bg-white text-white dark:text-slate-900 pl-2 pr-3 py-1.5 text-xs font-semibold hover:opacity-95 cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  {user.avatar_url ? (
+                    <img
+                      src={user.avatar_url}
+                      alt={user.name}
+                      referrerPolicy="no-referrer"
+                      className="h-6 w-6 rounded-full object-cover border border-white/20"
+                    />
+                  ) : (
+                    <span className="h-6 w-6 rounded-full bg-violet-600 text-white flex items-center justify-center text-[11px] font-bold">
+                      {user.name.slice(0, 1).toUpperCase()}
+                    </span>
+                  )}
+                  <span className="max-w-[110px] truncate">{user.name}</span>
+                  {unreadNotifications > 0 && (
+                    <span className="inline-flex items-center gap-0.5 text-violet-300 dark:text-violet-700 font-mono">
+                      <Bell className="h-3 w-3" />
+                      {unreadNotifications}
+                    </span>
+                  )}
+                  <ChevronDown className="h-3.5 w-3.5 opacity-80" />
+                </button>
+
+                {profileMenuOpen && (
+                  <div
+                    role="menu"
+                    className="absolute right-0 mt-2 w-72 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xl py-2 z-50"
+                  >
+                    <div className="px-4 py-2.5 border-b border-slate-100 dark:border-slate-800 flex items-center gap-3">
+                      {user.avatar_url ? (
+                        <img
+                          src={user.avatar_url}
+                          alt={user.name}
+                          referrerPolicy="no-referrer"
+                          className="h-10 w-10 rounded-full object-cover border border-slate-200 dark:border-slate-700 shrink-0"
+                        />
+                      ) : (
+                        <span className="h-10 w-10 rounded-full bg-violet-700 text-white flex items-center justify-center text-sm font-bold shrink-0">
+                          {user.name.slice(0, 1).toUpperCase()}
+                        </span>
+                      )}
+                      <div className="min-w-0">
+                        <p className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                          {user.name}
+                        </p>
+                        <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                          {user.email}
+                        </p>
+                        <p className="mt-1 inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                          <ShieldCheck className="h-3 w-3" />
+                          <span>
+                            {user.google_sub || user.auth_provider === 'google'
+                              ? 'Verified Google Account'
+                              : user.role}
+                          </span>
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="p-1.5 space-y-0.5">
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => navigate('dashboard')}
+                        className="w-full flex items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                      >
+                        <LayoutDashboard className="h-4 w-4 text-violet-600" />
+                        <span>Dashboard & My Tickets</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => void handleLogout()}
+                        className="w-full flex items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
+                      >
+                        <LogOut className="h-4 w-4" />
+                        <span>Sign Out</span>
+                      </button>
+                    </div>
+                  </div>
                 )}
-              </button>
+              </div>
             ) : (
               <button
                 type="button"
@@ -201,6 +320,24 @@ function CampusPulseShell() {
                 {item.label}
               </button>
             ))}
+            {user && (
+              <div className="pt-2 mt-2 border-t border-slate-200 dark:border-slate-800 space-y-1">
+                <button
+                  type="button"
+                  onClick={() => navigate('dashboard')}
+                  className="block w-full text-left px-3 py-2.5 rounded-lg text-sm font-medium text-violet-700 dark:text-violet-400 hover:bg-slate-100 dark:hover:bg-slate-900"
+                >
+                  Dashboard & Tickets
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleLogout()}
+                  className="block w-full text-left px-3 py-2.5 rounded-lg text-sm font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30"
+                >
+                  Sign Out ({user.email})
+                </button>
+              </div>
+            )}
           </div>
         )}
       </header>
@@ -235,6 +372,10 @@ function CampusPulseShell() {
             onEventsChanged={() => void loadPublicData()}
           />
         )}
+
+        {page === 'event-reviews' && <EventReviewsPage onNavigate={navigate} />}
+
+        {page === 'website-reviews' && <WebsiteReviewsPage onNavigate={navigate} />}
 
         {page === 'leaderboard' && <LeaderboardPage events={events} categories={categories} />}
 
@@ -298,6 +439,12 @@ function CampusPulseShell() {
               </button>
               <button type="button" onClick={() => navigate('events', { openCalendar: true })} className="text-left hover:underline cursor-pointer">
                 Event Calendar
+              </button>
+              <button type="button" onClick={() => navigate('event-reviews')} className="text-left hover:underline cursor-pointer">
+                Event Reviews
+              </button>
+              <button type="button" onClick={() => navigate('website-reviews')} className="text-left hover:underline cursor-pointer">
+                Website Reviews
               </button>
               <button type="button" onClick={() => navigate('leaderboard')} className="text-left hover:underline cursor-pointer">
                 Leaderboard

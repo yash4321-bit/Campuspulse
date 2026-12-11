@@ -1,0 +1,713 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "Authenticated CampusPulse student, organizer, or administrator profile",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120,
+          "description": "Full display name"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 5,
+          "maxLength": 160,
+          "description": "Verified account email address"
+        },
+        "role": {
+          "type": "string",
+          "enum": ["STUDENT", "ORGANIZER", "ADMIN"],
+          "description": "CampusPulse RBAC role"
+        },
+        "organizerApproved": {
+          "type": "boolean",
+          "description": "Whether organizer privileges are approved"
+        },
+        "usn": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 32,
+          "description": "University Seat Number"
+        },
+        "department": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120,
+          "description": "Academic department"
+        },
+        "semester": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 32,
+          "description": "Current semester"
+        },
+        "phone": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 24,
+          "description": "Contact phone number"
+        },
+        "avatarUrl": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 512,
+          "description": "Google profile picture URL"
+        },
+        "authProvider": {
+          "type": "string",
+          "enum": ["google", "local", "firebase"],
+          "description": "Authentication provider"
+        },
+        "isActive": {
+          "type": "boolean",
+          "description": "Whether account is active"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp"
+        }
+      },
+      "required": ["uid", "name", "email", "role", "organizerApproved", "authProvider", "isActive", "createdAt", "updatedAt"]
+    },
+    "AdminRole": {
+      "title": "AdminRole",
+      "description": "Trusted administrator authorization record keyed by Firebase UID",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 160
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "createdAt"]
+    },
+    "Event": {
+      "title": "Event",
+      "description": "CampusPulse free or paid college event",
+      "type": "object",
+      "properties": {
+        "eventId": {
+          "type": "integer",
+          "description": "Numeric event identifier aligned with CampusPulse catalog"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 180
+        },
+        "slug": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 200
+        },
+        "description": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 4000
+        },
+        "imageUrl": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "categoryId": {
+          "type": "integer"
+        },
+        "categoryName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "organizerUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "eventDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10
+        },
+        "startTime": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "endTime": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "venue": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 200
+        },
+        "registrationDeadline": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10
+        },
+        "eventType": {
+          "type": "string",
+          "enum": ["FREE", "PAID"]
+        },
+        "registrationFee": {
+          "type": "number"
+        },
+        "maxParticipants": {
+          "type": "integer"
+        },
+        "unlimitedCapacity": {
+          "type": "boolean"
+        },
+        "confirmedCount": {
+          "type": "integer"
+        },
+        "participationType": {
+          "type": "string",
+          "enum": ["INDIVIDUAL", "TEAM", "BOTH"]
+        },
+        "minTeamSize": {
+          "type": "integer"
+        },
+        "maxTeamSize": {
+          "type": "integer"
+        },
+        "eligibility": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "rules": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "contactInfo": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "status": {
+          "type": "string",
+          "enum": ["Upcoming", "Registration Open", "Registration Closed", "Ongoing", "Completed", "Cancelled"]
+        },
+        "approvalStatus": {
+          "type": "string",
+          "enum": ["APPROVED", "PENDING", "REJECTED"]
+        },
+        "paymentUpiId": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "isFeatured": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "eventId",
+        "title",
+        "slug",
+        "description",
+        "categoryName",
+        "organizerUid",
+        "eventDate",
+        "venue",
+        "registrationDeadline",
+        "eventType",
+        "registrationFee",
+        "maxParticipants",
+        "unlimitedCapacity",
+        "confirmedCount",
+        "participationType",
+        "eligibility",
+        "status",
+        "approvalStatus",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Registration": {
+      "title": "Registration",
+      "description": "Unique student registration for an event, keyed by ev_<eventId>_<userId> to prevent duplicates",
+      "type": "object",
+      "properties": {
+        "registrationCode": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 40,
+          "pattern": "^[A-Z0-9\\-]+$"
+        },
+        "qrPayload": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 300
+        },
+        "eventId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "eventTitle": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 180
+        },
+        "eventType": {
+          "type": "string",
+          "enum": ["FREE", "PAID"]
+        },
+        "registrationFee": {
+          "type": "number"
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "studentName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "usn": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 32
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 160
+        },
+        "department": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "semester": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "phone": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 24
+        },
+        "participationMode": {
+          "type": "string",
+          "enum": ["INDIVIDUAL", "TEAM"]
+        },
+        "teamName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "teamLeader": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "teamSize": {
+          "type": "integer"
+        },
+        "teamMembers": {
+          "type": "array"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["PENDING", "APPROVED", "CONFIRMED", "REJECTED", "CANCELLED", "WAITLISTED"]
+        },
+        "paymentStatus": {
+          "type": "string",
+          "enum": ["NOT_REQUIRED", "PENDING_PAYMENT", "SUBMITTED", "VERIFIED", "REJECTED", "REFUNDED"]
+        },
+        "attendanceMarked": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "registrationCode",
+        "qrPayload",
+        "eventId",
+        "eventTitle",
+        "eventType",
+        "registrationFee",
+        "userId",
+        "studentName",
+        "usn",
+        "email",
+        "department",
+        "semester",
+        "phone",
+        "participationMode",
+        "teamSize",
+        "teamMembers",
+        "status",
+        "paymentStatus",
+        "attendanceMarked",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Payment": {
+      "title": "Payment",
+      "description": "Paid event payment submission and admin/gateway verification record",
+      "type": "object",
+      "properties": {
+        "paymentSubmissionId": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 48,
+          "pattern": "^[A-Z0-9\\-]+$"
+        },
+        "registrationId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "registrationCode": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 40
+        },
+        "eventId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "eventTitle": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 180
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "studentName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "studentEmail": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 160
+        },
+        "paymentMethod": {
+          "type": "string",
+          "enum": ["UPI", "BANK_TRANSFER"]
+        },
+        "paymentGateway": {
+          "type": "string",
+          "enum": ["MANUAL_PHONEPE_UPI", "RAZORPAY", "CASHFREE"]
+        },
+        "amount": {
+          "type": "number"
+        },
+        "transactionReference": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 64
+        },
+        "verificationStatus": {
+          "type": "string",
+          "enum": ["SUBMITTED", "VERIFIED", "REJECTED", "REFUNDED"]
+        },
+        "rejectionReason": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "adminNotes": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "verifiedByUid": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "submittedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "paymentSubmissionId",
+        "registrationId",
+        "registrationCode",
+        "eventId",
+        "eventTitle",
+        "userId",
+        "studentName",
+        "studentEmail",
+        "paymentMethod",
+        "paymentGateway",
+        "amount",
+        "transactionReference",
+        "verificationStatus",
+        "submittedAt",
+        "updatedAt"
+      ]
+    },
+    "EventReview": {
+      "title": "EventReview",
+      "description": "System 1 event-specific review by a confirmed participant who attended the completed event",
+      "type": "object",
+      "properties": {
+        "eventId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "eventTitle": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 180
+        },
+        "registrationId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "reviewerName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "reviewerDepartment": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "reviewerAvatar": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "rating": {
+          "type": "integer"
+        },
+        "organizationRating": {
+          "type": "integer"
+        },
+        "comments": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 1500
+        },
+        "suggestions": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "moderationStatus": {
+          "type": "string",
+          "enum": ["APPROVED", "HIDDEN"]
+        },
+        "moderationReason": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "eventId",
+        "eventTitle",
+        "registrationId",
+        "userId",
+        "reviewerName",
+        "rating",
+        "organizationRating",
+        "comments",
+        "moderationStatus",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WebsiteReview": {
+      "title": "WebsiteReview",
+      "description": "System 2 platform-wide CampusPulse testimonial, one per verified Google account",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "reviewerName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "reviewerDepartment": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "reviewerAvatar": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "rating": {
+          "type": "integer"
+        },
+        "feedbackText": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 1500
+        },
+        "suggestions": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "moderationStatus": {
+          "type": "string",
+          "enum": ["PENDING", "APPROVED", "REJECTED"]
+        },
+        "moderationReason": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "reviewerName",
+        "rating",
+        "feedbackText",
+        "moderationStatus",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ConnectionTest": {
+      "title": "ConnectionTest",
+      "description": "Read-only connectivity probe document for startup verification",
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "maxLength": 40
+        }
+      }
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/User"
+      },
+      "description": "Verified user profiles with strict owner/admin PII isolation"
+    },
+    "/admins/{userId}": {
+      "schema": {
+        "$ref": "#/entities/AdminRole"
+      },
+      "description": "Trusted administrator lookup table"
+    },
+    "/events/{eventId}": {
+      "schema": {
+        "$ref": "#/entities/Event"
+      },
+      "description": "CampusPulse free and paid event catalog"
+    },
+    "/registrations/{registrationId}": {
+      "schema": {
+        "$ref": "#/entities/Registration"
+      },
+      "description": "Event registrations keyed deterministically as ev_<eventId>_<userId> to block duplicates"
+    },
+    "/payments/{paymentId}": {
+      "schema": {
+        "$ref": "#/entities/Payment"
+      },
+      "description": "PhonePe QR manual payment submissions and server-verified gateway records"
+    },
+    "/event_reviews/{reviewId}": {
+      "schema": {
+        "$ref": "#/entities/EventReview"
+      },
+      "description": "System 1 event-wise reviews keyed as ev_<eventId>_<userId>"
+    },
+    "/website_reviews/{reviewId}": {
+      "schema": {
+        "$ref": "#/entities/WebsiteReview"
+      },
+      "description": "System 2 website-wide reviews keyed by userId"
+    },
+    "/test/connection": {
+      "schema": {
+        "$ref": "#/entities/ConnectionTest"
+      },
+      "description": "Startup Firestore connectivity probe document"
+    }
+  }
+}

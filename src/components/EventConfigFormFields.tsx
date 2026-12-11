@@ -25,16 +25,17 @@ export function createDefaultEventFormConfig(): EventFormConfigState {
     waitlistEnabled: true,
     paymentConfig: {
       upi_enabled: true,
-      upi_id: 'biet.campuspulse@sbi',
-      upi_recipient_name: 'BIET Student Activity Cell',
-      upi_qr_image: null,
+      upi_id: '9036341673@ybl',
+      upi_recipient_name: 'PhonePe UPI · CampusPulse BIET',
+      upi_qr_image: '/assets/phonepe-qr.png',
       bank_enabled: true,
       account_holder_name: 'Bapuji Institute of Engineering & Technology',
       bank_name: 'State Bank of India',
       account_number: '30948120541',
       ifsc_code: 'SBIN0040192',
       branch_name: 'BIET Campus Branch, Davangere',
-      payment_instructions: 'Mention your USN in remarks and upload screenshot with 12-digit UTR.',
+      payment_instructions:
+        'Pay the exact event fee via PhonePe UPI QR or 9036341673@ybl and enter your 12-digit UTR number (screenshot optional).',
       verification_mode: 'MANUAL_ADMIN',
     },
   };
@@ -204,9 +205,10 @@ export function EventConfigFormFields({ value, onChange }: EventConfigFormFields
                 />
                 <label className="flex items-center justify-center rounded-lg border border-dashed border-slate-300 dark:border-slate-700 px-3 py-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer">
                   <span className="truncate">
-                    {value.paymentConfig.upi_qr_image
+                    {value.paymentConfig.upi_qr_image &&
+                    value.paymentConfig.upi_qr_image !== '/assets/phonepe-qr.png'
                       ? 'Custom QR Uploaded'
-                      : 'Optional Custom QR Image'}
+                      : 'Default PhonePe QR Active'}
                   </span>
                   <input
                     type="file"

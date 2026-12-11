@@ -11,6 +11,7 @@ import {
   CreditCard,
   Hourglass,
   MapPin,
+  Pencil,
   Plus,
   QrCode,
   ShieldCheck,
@@ -25,10 +26,12 @@ import { apiFetch, useAuth, useToast } from '../api.ts';
 import { EventVisual } from '../components/EventVisual.tsx';
 import { GoogleSignInButton } from '../components/GoogleSignInButton.tsx';
 import { QrTicketModal } from '../components/QrTicketModal.tsx';
+import { StarRatingDisplay, StarRatingInput } from '../components/StarRating.tsx';
 import type {
   AppPage,
   CampusEvent,
   EventPaymentConfig,
+  EventReviewEligibility,
   FeedbackItem,
   PaymentRecord,
   Registration,
@@ -85,6 +88,8 @@ export function EventDetailPage({ eventId, onNavigate, onEventsChanged }: EventD
     }>
   >([]);
   const [reviews, setReviews] = useState<FeedbackItem[]>([]);
+  const [myReview, setMyReview] = useState<FeedbackItem | null>(null);
+  const [reviewEligibility, setReviewEligibility] = useState<EventReviewEligibility | null>(null);
   const [myReg, setMyReg] = useState<Registration | null>(null);
   const [myReservation, setMyReservation] = useState<SeatReservation | null>(null);
   const [myLatestPayment, setMyLatestPayment] = useState<PaymentRecord | null>(null);
@@ -121,6 +126,8 @@ export function EventDetailPage({ eventId, onNavigate, onEventsChanged }: EventD
   const [orgRating, setOrgRating] = useState(5);
   const [comments, setComments] = useState('');
   const [suggestions, setSuggestions] = useState('');
+  const [isEditingReview, setIsEditingReview] = useState(false);
+  const [submittingFeedback, setSubmittingFeedback] = useState(false);
 
   const loadDetail = useCallback(async () => {
     setLoading(true);
@@ -129,6 +136,8 @@ export function EventDetailPage({ eventId, onNavigate, onEventsChanged }: EventD
         event: CampusEvent;
         publishedResults: typeof publishedResults;
         reviews: FeedbackItem[];
+        myReview: FeedbackItem | null;
+        reviewEligibility: EventReviewEligibility | null;
         myRegistration: Registration | null;
         myReservation: SeatReservation | null;
         myLatestPayment: PaymentRecord | null;
@@ -136,6 +145,14 @@ export function EventDetailPage({ eventId, onNavigate, onEventsChanged }: EventD
       setEvent(data.event);
       setPublishedResults(data.publishedResults || []);
       setReviews(data.reviews || []);
+      setMyReview(data.myReview || null);
+      setReviewEligibility(data.reviewEligibility || null);
+      if (data.myReview) {
+        setRating(data.myReview.rating);
+        setOrgRating(data.myReview.organization_rating);
+        setComments(data.myReview.comments);
+        setSuggestions(data.myReview.suggestions || '');
+      }
       setMyReg(data.myRegistration || null);
       setMyReservation(data.myReservation || null);
       setMyLatestPayment(data.myLatestPayment || null);
@@ -193,6 +210,9 @@ export function EventDetailPage({ eventId, onNavigate, onEventsChanged }: EventD
       if (user.semester) setSemester(user.semester);
       if (user.phone) setPhone(user.phone);
       setTeamLeader((prev) => prev || user.name || '');
+    } else {
+      setStudentName('');
+      setTeamLeader('');
     }
   }, [user]);
 
@@ -278,7 +298,7 @@ export function EventDetailPage({ eventId, onNavigate, onEventsChanged }: EventD
         pushToast(`Registration confirmed! Ticket ${res.registration.registration_code} issued.`, 'success');
       } else {
         pushToast(
-          `Seat temporarily reserved for ${event.reservation_minutes || 15} mins. Complete payment & upload proof below.`,
+          `Seat temporarily reserved for ${event.reservation_minutes || 15} mins. Complete payment & enter your 12-digit UTR below.`,
           'info'
         );
       }
@@ -327,24 +347,36 @@ export function EventDetailPage({ eventId, onNavigate, onEventsChanged }: EventD
       pushToast(`Entered amount must exactly equal Rs. ${event.registration_fee}.`, 'error');
       return;
     }
-    if (!proofDataUrl) {
-      pushToast('Please upload your UPI / Bank payment screenshot proof.', 'error');
+
+    const cleanUtr = utrRef.trim();
+    if (payMethod === 'UPI' && !/^\d{12}$/.test(cleanUtr)) {
+      pushToast('Please enter a valid 12-digit PhonePe / UPI UTR number.', 'error');
+      return;
+    }
+    if (payMethod === 'BANK_TRANSFER' && cleanUtr.length < 6) {
+      pushToast('Please enter a valid Bank Transfer UTR / reference number.', 'error');
       return;
     }
 
     setSubmittingPayment(true);
     try {
-      await apiFetch('/api/payments/submit', {
+      const res = await apiFetch<{ payment?: PaymentRecord }>('/api/payments/submit', {
         method: 'POST',
         body: JSON.stringify({
           registration_id: myReg.id,
           payment_method: payMethod,
           amount: numericAmount,
-          transaction_reference: utrRef.trim(),
-          proof_data_url: proofDataUrl,
+          transaction_reference: cleanUtr,
+          proof_data_url: proofDataUrl || undefined,
         }),
       });
-      pushToast('Payment proof submitted for Administrator verification.', 'success');
+      const subId = res.payment?.payment_submission_id;
+      pushToast(
+        subId
+          ? `Payment submitted (${subId}) — Pending Verification by Admin.`
+          : 'Payment submitted — Pending Verification by Admin.',
+        'success'
+      );
       setUtrRef('');
       setProofDataUrl('');
       setProofFileName('');
@@ -360,9 +392,11 @@ export function EventDetailPage({ eventId, onNavigate, onEventsChanged }: EventD
   const handleFeedback = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!event) return;
+    setSubmittingFeedback(true);
     try {
-      await apiFetch(`/api/events/${event.id}/feedback`, {
-        method: 'POST',
+      const isEdit = Boolean(myReview);
+      await apiFetch<{ review?: FeedbackItem }>(`/api/events/${event.id}/feedback`, {
+        method: isEdit ? 'PUT' : 'POST',
         body: JSON.stringify({
           rating,
           organization_rating: orgRating,
@@ -370,12 +404,19 @@ export function EventDetailPage({ eventId, onNavigate, onEventsChanged }: EventD
           suggestions,
         }),
       });
-      pushToast('Thank you! Your feedback has been recorded.', 'success');
-      setComments('');
-      setSuggestions('');
-      void loadDetail();
+      pushToast(
+        isEdit
+          ? 'Your event review has been updated.'
+          : 'Thank you! Your event review has been published.',
+        'success'
+      );
+      setIsEditingReview(false);
+      onEventsChanged();
+      await loadDetail();
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : 'Unable to submit feedback', 'error');
+      pushToast(err instanceof Error ? err.message : 'Unable to submit event review', 'error');
+    } finally {
+      setSubmittingFeedback(false);
     }
   };
 
@@ -400,6 +441,8 @@ export function EventDetailPage({ eventId, onNavigate, onEventsChanged }: EventD
     myReg &&
     (myReg.status === 'CONFIRMED' || myReg.status === 'APPROVED') &&
     (event.event_type === 'FREE' || myReg.payment_status === 'VERIFIED');
+
+  const isGoogleVerified = Boolean(user && (user.google_sub || user.auth_provider === 'google'));
 
   return (
     <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-10 space-y-10">
@@ -442,20 +485,28 @@ export function EventDetailPage({ eventId, onNavigate, onEventsChanged }: EventD
             </div>
 
             <div className="p-6 space-y-4">
-              <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-                <span className="font-semibold text-violet-700 dark:text-violet-400">
-                  {event.category_name}
-                </span>
-                <span aria-hidden="true">·</span>
-                <span>{event.status}</span>
-                <span aria-hidden="true">·</span>
-                <span>{event.participation_type}</span>
-                {event.is_demo === 1 && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span>Demo Sample Event</span>
-                  </>
-                )}
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-semibold text-violet-700 dark:text-violet-400">
+                    {event.category_name}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>{event.status}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>{event.participation_type}</span>
+                  {event.is_demo === 1 && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span>Demo Sample Event</span>
+                    </>
+                  )}
+                </div>
+                <StarRatingDisplay
+                  rating={event.avg_rating}
+                  count={event.feedback_count ?? reviews.length}
+                  size="sm"
+                  emptyLabel={event.status === 'Completed' ? 'No reviews yet' : 'Reviews after event'}
+                />
               </div>
 
               <h1 className="font-display text-2xl sm:text-3xl font-bold text-slate-900 dark:text-white">
@@ -588,57 +639,98 @@ export function EventDetailPage({ eventId, onNavigate, onEventsChanged }: EventD
             </div>
           )}
 
-          {/* Event Feedback Section */}
-          {event.status === 'Completed' && (
-            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-5">
-              <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
-                Participant Feedback & Ratings
-              </h2>
+          {/* System 1: Event Reviews & Feedback Section (shown for every event) */}
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-4 border-b border-slate-100 dark:border-slate-800">
+              <div>
+                <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
+                  Event Reviews & Feedback
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Verified ratings from confirmed participants who attended this event.
+                </p>
+              </div>
+              <StarRatingDisplay
+                rating={event.avg_rating}
+                count={event.feedback_count ?? reviews.length}
+                size="md"
+                emptyLabel="No reviews yet"
+              />
+            </div>
 
-              {user && isConfirmedTicket && (
+            {reviewEligibility?.eligible ? (
+              myReview && myReview.moderation_status === 'HIDDEN' ? (
+                <div className="rounded-lg border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/30 p-4 text-xs text-rose-800 dark:text-rose-200">
+                  Your review for this event has been hidden by an administrator
+                  {myReview.moderation_reason ? `: ${myReview.moderation_reason}` : '.'}
+                </div>
+              ) : myReview && !isEditingReview ? (
+                <div className="rounded-lg border border-violet-200 dark:border-violet-900/60 bg-violet-50/50 dark:bg-violet-950/20 p-4 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-violet-800 dark:text-violet-300">
+                      Your Published Review
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRating(myReview.rating);
+                        setOrgRating(myReview.organization_rating);
+                        setComments(myReview.comments);
+                        setSuggestions(myReview.suggestions || '');
+                        setIsEditingReview(true);
+                      }}
+                      className="inline-flex items-center gap-1 text-xs font-semibold text-violet-700 dark:text-violet-300 hover:underline cursor-pointer"
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
+                      <span>Edit My Review</span>
+                    </button>
+                  </div>
+                  <StarRatingDisplay rating={myReview.rating} size="sm" />
+                  <p className="text-sm text-slate-700 dark:text-slate-200">{myReview.comments}</p>
+                  {myReview.suggestions && (
+                    <p className="text-xs text-slate-500">Suggestion: {myReview.suggestions}</p>
+                  )}
+                </div>
+              ) : (
                 <form
                   onSubmit={handleFeedback}
                   className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-4 space-y-3"
                 >
-                  <p className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                    Share your experience as a verified participant
-                  </p>
-                  <div className="grid grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-xs text-slate-500 mb-1">Overall Rating (1–5)</label>
-                      <select
-                        value={rating}
-                        onChange={(e) => setRating(Number(e.target.value))}
-                        className="w-full rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-sm"
+                  <div className="flex items-center justify-between">
+                    <p className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                      {myReview
+                        ? 'Edit your event review'
+                        : 'Share your review as a confirmed attendee'}
+                    </p>
+                    {isEditingReview && (
+                      <button
+                        type="button"
+                        onClick={() => setIsEditingReview(false)}
+                        className="text-xs font-medium text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
                       >
-                        {[5, 4, 3, 2, 1].map((v) => (
-                          <option key={v} value={v}>
-                            {v} / 5
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                    <div>
-                      <label className="block text-xs text-slate-500 mb-1">Organization (1–5)</label>
-                      <select
-                        value={orgRating}
-                        onChange={(e) => setOrgRating(Number(e.target.value))}
-                        className="w-full rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-sm"
-                      >
-                        {[5, 4, 3, 2, 1].map((v) => (
-                          <option key={v} value={v}>
-                            {v} / 5
-                          </option>
-                        ))}
-                      </select>
-                    </div>
+                        Cancel
+                      </button>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <StarRatingInput
+                      label="Overall Event Rating"
+                      value={rating}
+                      onChange={setRating}
+                    />
+                    <StarRatingInput
+                      label="Organization & Conduct"
+                      value={orgRating}
+                      onChange={setOrgRating}
+                    />
                   </div>
                   <textarea
                     value={comments}
                     onChange={(e) => setComments(e.target.value)}
-                    placeholder="What worked well during the competition?"
-                    rows={2}
+                    placeholder="Share your experience, problem quality, mentoring, or stage setup..."
+                    rows={3}
                     required
+                    minLength={5}
                     className="w-full rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-sm"
                   />
                   <input
@@ -650,44 +742,76 @@ export function EventDetailPage({ eventId, onNavigate, onEventsChanged }: EventD
                   />
                   <button
                     type="submit"
-                    className="rounded-lg bg-violet-700 hover:bg-violet-800 text-white px-4 py-2 text-xs font-semibold cursor-pointer"
+                    disabled={submittingFeedback}
+                    className="rounded-lg bg-violet-700 hover:bg-violet-800 text-white px-4 py-2 text-xs font-semibold disabled:opacity-60 cursor-pointer"
                   >
-                    Submit Event Feedback
+                    {submittingFeedback
+                      ? 'Saving...'
+                      : myReview
+                        ? 'Update Event Review'
+                        : 'Publish Event Review'}
                   </button>
                 </form>
-              )}
+              )
+            ) : (
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3.5 text-xs text-slate-600 dark:text-slate-400">
+                {reviewEligibility?.reason ||
+                  'Reviews unlock after this event is completed for participants with verified attendance.'}
+              </div>
+            )}
 
-              {reviews.length === 0 ? (
-                <p className="text-sm text-slate-500">No participant reviews submitted yet.</p>
-              ) : (
-                <div className="space-y-3">
-                  {reviews.map((rev) => (
-                    <div
-                      key={rev.id}
-                      className="rounded-lg border border-slate-200 dark:border-slate-800 p-4 space-y-1.5"
-                    >
-                      <div className="flex items-center justify-between">
-                        <p className="text-sm font-semibold text-slate-900 dark:text-white">
-                          {rev.reviewer_name} ·{' '}
-                          <span className="font-normal text-xs text-slate-500">
-                            {rev.reviewer_department}
+            {reviews.length === 0 ? (
+              <p className="text-sm text-slate-500">
+                {event.status === 'Completed'
+                  ? 'No participant reviews submitted yet.'
+                  : 'Reviews will appear here once the event completes and attendees submit feedback.'}
+              </p>
+            ) : (
+              <div className="space-y-3">
+                {reviews.map((rev) => (
+                  <div
+                    key={rev.id}
+                    className="rounded-lg border border-slate-200 dark:border-slate-800 p-4 space-y-2"
+                  >
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        {rev.reviewer_avatar ? (
+                          <img
+                            src={rev.reviewer_avatar}
+                            alt={rev.reviewer_name || 'Student'}
+                            referrerPolicy="no-referrer"
+                            className="h-8 w-8 rounded-full object-cover border border-slate-200 dark:border-slate-700 shrink-0"
+                          />
+                        ) : (
+                          <span className="h-8 w-8 rounded-full bg-violet-700 text-white flex items-center justify-center text-xs font-bold shrink-0">
+                            {(rev.reviewer_name || 'S').slice(0, 1).toUpperCase()}
                           </span>
-                        </p>
-                        <span className="inline-flex items-center gap-1 text-xs font-mono font-semibold text-amber-600">
-                          <Star className="h-3.5 w-3.5 fill-amber-500 text-amber-500" />
-                          {rev.rating}/5
-                        </span>
+                        )}
+                        <div className="min-w-0">
+                          <p className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                            {rev.reviewer_name}
+                          </p>
+                          <p className="text-xs text-slate-500 truncate">
+                            {rev.reviewer_department || 'BIET Student'} ·{' '}
+                            {(rev.updated_at || rev.created_at).slice(0, 10)}
+                            {rev.updated_at && rev.updated_at !== rev.created_at ? ' (Edited)' : ''}
+                          </p>
+                        </div>
                       </div>
-                      <p className="text-sm text-slate-600 dark:text-slate-300">{rev.comments}</p>
-                      {rev.suggestions && (
-                        <p className="text-xs text-slate-500">Suggestion: {rev.suggestions}</p>
-                      )}
+                      <span className="inline-flex items-center gap-1 text-xs font-mono font-semibold text-amber-600 shrink-0">
+                        <Star className="h-3.5 w-3.5 fill-amber-400 text-amber-500" />
+                        {rev.rating}/5
+                      </span>
                     </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
+                    <p className="text-sm text-slate-600 dark:text-slate-300">{rev.comments}</p>
+                    {rev.suggestions && (
+                      <p className="text-xs text-slate-500">Suggestion: {rev.suggestions}</p>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
 
         {/* Right: Registration & Payment Verification Checkout Panel */}
@@ -756,21 +880,43 @@ export function EventDetailPage({ eventId, onNavigate, onEventsChanged }: EventD
                   </button>
                 </div>
               ) : myReg.payment_status === 'SUBMITTED' ? (
-                <div className="rounded-xl border border-violet-300 dark:border-violet-800 bg-violet-50/70 dark:bg-violet-950/30 p-4 space-y-2.5">
-                  <div className="flex items-center gap-2 text-violet-900 dark:text-violet-300 font-semibold text-sm">
-                    <Hourglass className="h-4 w-4" />
-                    <span>Submitted for Admin Verification</span>
+                <div className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50/60 dark:bg-amber-950/25 p-4 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-amber-900 dark:text-amber-300 font-semibold text-sm">
+                      <Hourglass className="h-4 w-4" />
+                      <span>Pending Verification</span>
+                    </div>
+                    <span className="rounded px-2 py-0.5 text-[10px] font-bold bg-amber-200/80 text-amber-900 dark:bg-amber-900/60 dark:text-amber-200">
+                      PENDING ADMIN CHECK
+                    </span>
+                  </div>
+                  <div className="rounded-lg border border-amber-200 dark:border-amber-800/70 bg-white/80 dark:bg-slate-900/70 p-3 space-y-1 text-xs">
+                    {myLatestPayment?.payment_submission_id && (
+                      <p className="flex items-center justify-between">
+                        <span className="text-slate-500">Payment Submission ID</span>
+                        <span className="font-mono font-bold text-violet-700 dark:text-violet-400">
+                          {myLatestPayment.payment_submission_id}
+                        </span>
+                      </p>
+                    )}
+                    <p className="flex items-center justify-between">
+                      <span className="text-slate-500">Registration ID</span>
+                      <span className="font-mono font-bold text-slate-900 dark:text-white">
+                        {myReg.registration_code}
+                      </span>
+                    </p>
+                    <p className="flex items-center justify-between">
+                      <span className="text-slate-500">UTR / Reference</span>
+                      <span className="font-mono font-bold text-slate-900 dark:text-white">
+                        {myLatestPayment?.transaction_reference || 'Recorded'}
+                      </span>
+                    </p>
                   </div>
                   <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
-                    Registration <span className="font-mono font-bold">{myReg.registration_code}</span>{' '}
-                    and payment UTR{' '}
-                    <span className="font-mono font-bold">
-                      {myLatestPayment?.transaction_reference || 'Recorded'}
-                    </span>{' '}
-                    are queued for administrator verification. Your seat remains safely held.
+                    Your UTR has been recorded and your seat is temporarily held while the Admin verifies the actual transaction in the payment account (9036341673@ybl).
                   </p>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                    Your QR entry ticket unlocks automatically as soon as an Admin verifies your payment.
+                    Your seat confirmation and QR entry ticket unlock automatically once approved.
                   </p>
                 </div>
               ) : (
@@ -784,7 +930,7 @@ export function EventDetailPage({ eventId, onNavigate, onEventsChanged }: EventD
                       )}
                     </div>
                     <p className="text-amber-800 dark:text-amber-200">
-                      Complete payment of Rs. {event.registration_fee} and upload your UTR + proof screenshot below.
+                      Pay the exact fee of Rs. {event.registration_fee} and submit your 12-digit UTR below (screenshot optional).
                     </p>
                   </div>
 
@@ -795,7 +941,7 @@ export function EventDetailPage({ eventId, onNavigate, onEventsChanged }: EventD
                         Previous Payment Rejected
                       </p>
                       <p>
-                        Reason: {myLatestPayment?.rejection_reason || 'Verification mismatch'}. Please submit a valid UTR and clear proof image below.
+                        Reason: {myLatestPayment?.rejection_reason || 'Verification mismatch'}. Please submit a valid 12-digit UTR below.
                       </p>
                     </div>
                   )}
@@ -815,7 +961,7 @@ export function EventDetailPage({ eventId, onNavigate, onEventsChanged }: EventD
                             }`}
                           >
                             <Smartphone className="h-3.5 w-3.5" />
-                            <span>UPI Payment</span>
+                            <span>PhonePe UPI QR</span>
                           </button>
                         )}
                         {Boolean(paymentConfig.bank_enabled) && (
@@ -838,56 +984,74 @@ export function EventDetailPage({ eventId, onNavigate, onEventsChanged }: EventD
                         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-4 space-y-3 text-xs">
                           <div className="flex items-center justify-between">
                             <div>
-                              <p className="text-slate-500">Payable Amount</p>
+                              <p className="text-slate-500">Exact Payable Amount</p>
                               <p className="font-display text-lg font-bold text-slate-900 dark:text-white tabular-nums">
                                 Rs. {event.registration_fee}
                               </p>
                             </div>
                             <div className="text-right">
-                              <p className="text-slate-500">Recipient</p>
-                              <p className="font-semibold text-slate-900 dark:text-white">
-                                {paymentConfig.upi_recipient_name || 'BIET CampusPulse'}
+                              <p className="text-slate-500">Payment Method</p>
+                              <p className="font-semibold text-violet-700 dark:text-violet-300">
+                                {paymentConfig.upi_recipient_name || 'PhonePe UPI · CampusPulse BIET'}
                               </p>
                             </div>
                           </div>
 
-                          {(paymentConfig.upi_qr_image || upiQrDataUrl) && (
-                            <div className="flex flex-col items-center bg-white rounded-lg p-3 border border-slate-200">
-                              <img
-                                src={paymentConfig.upi_qr_image || upiQrDataUrl}
-                                alt={`UPI QR for ${event.title}`}
-                                className="h-44 w-44 object-contain"
-                              />
-                              <p className="mt-1.5 text-[11px] text-slate-600 font-medium">
-                                Scan with GPay / PhonePe / Paytm / BHIM (Exact Rs. {event.registration_fee})
+                          <div className="flex flex-col items-center bg-white rounded-lg p-3.5 border border-slate-200">
+                            <img
+                              src={paymentConfig.upi_qr_image || '/assets/phonepe-qr.png' || upiQrDataUrl}
+                              alt={`PhonePe UPI QR for ${event.title}`}
+                              className="h-48 w-48 object-contain"
+                            />
+                            <p className="mt-2 text-[11px] text-slate-700 font-semibold text-center">
+                              Scan PhonePe UPI QR & Pay Exact Rs. {event.registration_fee}
+                            </p>
+                            <p className="text-[10px] text-slate-500 text-center">
+                              Supported via PhonePe, Google Pay, Paytm & BHIM UPI
+                            </p>
+                          </div>
+
+                          <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3 py-2">
+                            <div className="min-w-0">
+                              <p className="text-[10px] text-slate-500">PhonePe UPI ID</p>
+                              <p className="font-mono font-bold text-slate-900 dark:text-white truncate">
+                                {paymentConfig.upi_id || '9036341673@ybl'}
                               </p>
                             </div>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleCopy('UPI ID', paymentConfig.upi_id || '9036341673@ybl')
+                              }
+                              className="inline-flex items-center gap-1 rounded border border-slate-300 dark:border-slate-700 px-2.5 py-1 text-[11px] font-semibold hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer shrink-0"
+                            >
+                              <Copy className="h-3 w-3" />
+                              <span>Copy UPI ID</span>
+                            </button>
+                          </div>
+
+                          {paymentConfig.upi_uri && (
+                            <a
+                              href={paymentConfig.upi_uri}
+                              className="w-full flex items-center justify-center gap-1.5 rounded-lg border border-violet-300 dark:border-violet-700 bg-violet-50 dark:bg-violet-950/30 py-2 text-[11px] font-semibold text-violet-800 dark:text-violet-300 hover:bg-violet-100 dark:hover:bg-violet-950/50"
+                            >
+                              <Smartphone className="h-3.5 w-3.5" />
+                              <span>Open PhonePe / UPI App (Rs. {event.registration_fee})</span>
+                            </a>
                           )}
 
-                          {paymentConfig.upi_id && (
-                            <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3 py-2">
-                              <div className="min-w-0">
-                                <p className="text-[10px] text-slate-500">UPI ID</p>
-                                <p className="font-mono font-semibold text-slate-900 dark:text-white truncate">
-                                  {paymentConfig.upi_id}
-                                </p>
-                              </div>
-                              <button
-                                type="button"
-                                onClick={() => void handleCopy('UPI ID', paymentConfig.upi_id!)}
-                                className="inline-flex items-center gap-1 rounded border border-slate-300 dark:border-slate-700 px-2.5 py-1 text-[11px] font-semibold hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer shrink-0"
-                              >
-                                <Copy className="h-3 w-3" />
-                                <span>Copy</span>
-                              </button>
-                            </div>
-                          )}
-
-                          {paymentConfig.payment_instructions && (
-                            <p className="text-[11px] text-slate-600 dark:text-slate-400">
-                              {paymentConfig.payment_instructions}
+                          <div className="rounded-lg bg-slate-100 dark:bg-slate-900 px-3 py-2 text-[11px] text-slate-600 dark:text-slate-300 space-y-0.5">
+                            <p className="font-semibold text-slate-800 dark:text-slate-200">
+                              Payment Instructions:
                             </p>
-                          )}
+                            <p>
+                              1. Pay the exact fee of <span className="font-bold">Rs. {event.registration_fee}</span> to{' '}
+                              <span className="font-mono font-semibold">{paymentConfig.upi_id || '9036341673@ybl'}</span>.
+                            </p>
+                            <p>
+                              2. Copy your 12-digit UTR / transaction reference number from PhonePe / UPI history and submit it below.
+                            </p>
+                          </div>
                         </div>
                       ) : (
                         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-4 space-y-2.5 text-xs">
@@ -949,30 +1113,69 @@ export function EventDetailPage({ eventId, onNavigate, onEventsChanged }: EventD
                         )}
 
                         <div>
-                          <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                            {payMethod === 'UPI'
-                              ? 'UPI Transaction Reference / 12-Digit UTR Number'
-                              : 'Bank Transfer UTR / Reference Number'}
-                          </label>
+                          <div className="flex items-center justify-between mb-1">
+                            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                              {payMethod === 'UPI'
+                                ? '12-Digit PhonePe / UPI UTR Number *'
+                                : 'Bank Transfer UTR / Reference Number *'}
+                            </label>
+                            {payMethod === 'UPI' && (
+                              <span
+                                className={`text-[10px] font-mono font-semibold ${
+                                  /^\d{12}$/.test(utrRef.trim())
+                                    ? 'text-emerald-600 dark:text-emerald-400'
+                                    : 'text-slate-500'
+                                }`}
+                              >
+                                {utrRef.replace(/\D/g, '').length}/12 digits
+                              </span>
+                            )}
+                          </div>
                           <input
                             type="text"
                             value={utrRef}
-                            onChange={(e) => setUtrRef(e.target.value)}
-                            placeholder="e.g. 610294857321 or IMPS920192"
-                            minLength={6}
+                            onChange={(e) =>
+                              setUtrRef(
+                                payMethod === 'UPI'
+                                  ? e.target.value.replace(/\D/g, '').slice(0, 12)
+                                  : e.target.value
+                              )
+                            }
+                            placeholder={
+                              payMethod === 'UPI'
+                                ? 'Enter 12-digit UTR (e.g. 610294857321)'
+                                : 'e.g. IMPS92019283'
+                            }
+                            inputMode={payMethod === 'UPI' ? 'numeric' : 'text'}
+                            minLength={payMethod === 'UPI' ? 12 : 6}
+                            maxLength={payMethod === 'UPI' ? 12 : 32}
                             required
-                            className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono"
+                            className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono tracking-wider"
                           />
                         </div>
 
                         <div>
-                          <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                            Upload Payment Screenshot Proof (PNG, JPG, WebP · max 2.5 MB)
-                          </label>
+                          <div className="flex items-center justify-between mb-1">
+                            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                              Payment Screenshot (Optional · PNG, JPG, WebP)
+                            </label>
+                            {proofDataUrl && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setProofDataUrl('');
+                                  setProofFileName('');
+                                }}
+                                className="text-[11px] font-semibold text-rose-600 hover:underline cursor-pointer"
+                              >
+                                Remove
+                              </button>
+                            )}
+                          </div>
                           <label className="flex items-center justify-center gap-2 rounded-lg border border-dashed border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-3 text-xs font-medium text-slate-600 dark:text-slate-300 hover:border-violet-500 cursor-pointer">
                             <Upload className="h-4 w-4 text-violet-600" />
                             <span className="truncate">
-                              {proofFileName || 'Choose payment confirmation screenshot'}
+                              {proofFileName || 'Optional: attach PhonePe payment screenshot'}
                             </span>
                             <input
                               type="file"
@@ -991,7 +1194,7 @@ export function EventDetailPage({ eventId, onNavigate, onEventsChanged }: EventD
                         </div>
 
                         <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-snug">
-                          Security note: CampusPulse never requests UPI PINs, passwords, or OTPs. All payments are verified manually by an Administrator before issuing tickets.
+                          Verification policy: Submitting a UTR or screenshot keeps your status as <span className="font-semibold">Pending Verification</span> until an Admin checks the transaction in the payment account (9036341673@ybl).
                         </p>
 
                         <button
@@ -1000,8 +1203,8 @@ export function EventDetailPage({ eventId, onNavigate, onEventsChanged }: EventD
                           className="w-full rounded-lg bg-violet-700 hover:bg-violet-800 text-white px-4 py-2.5 text-sm font-semibold transition-colors disabled:opacity-60 cursor-pointer"
                         >
                           {submittingPayment
-                            ? 'Submitting Payment Proof...'
-                            : 'Submit Payment for Admin Verification'}
+                            ? 'Submitting Payment Details...'
+                            : 'Submit Payment for Verification'}
                         </button>
                       </form>
                     </div>
@@ -1019,7 +1222,7 @@ export function EventDetailPage({ eventId, onNavigate, onEventsChanged }: EventD
 
                 {event.waitlist_enabled === 1 &&
                   (event.status === 'Registration Open' || event.status === 'Upcoming') &&
-                  (user ? (
+                  (isGoogleVerified ? (
                     <button
                       type="button"
                       disabled={joiningWaitlist}
@@ -1029,53 +1232,67 @@ export function EventDetailPage({ eventId, onNavigate, onEventsChanged }: EventD
                       {joiningWaitlist ? 'Joining Waitlist...' : 'Join Waiting List'}
                     </button>
                   ) : (
-                    <GoogleSignInButton label="Sign in with Google to Join Waitlist" />
+                    <GoogleSignInButton
+                      label="Continue with Google to Join Waitlist"
+                      onSuccess={() => void loadDetail()}
+                    />
                   ))}
               </div>
             ) : !isOpenForReg ? (
               <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-4 text-sm text-slate-600 dark:text-slate-400">
                 Registration is currently closed ({event.status}).
               </div>
-            ) : !user ? (
+            ) : !isGoogleVerified ? (
               <div className="space-y-4">
-                <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-4 text-sm text-slate-700 dark:text-slate-300">
-                  {event.event_type === 'PAID'
-                    ? `Sign in with Google or student credentials to reserve 1 of ${availSeats} available seats and complete Rs. ${event.registration_fee} payment.`
-                    : 'Sign in with your Google account or student credentials for one-click free registration and instant QR ticket issuance.'}
+                <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-4 text-sm text-slate-700 dark:text-slate-300 space-y-1.5">
+                  <p className="font-semibold text-slate-900 dark:text-white">
+                    {user
+                      ? 'Google Account Verification Required'
+                      : 'Sign In with Google to Register'}
+                  </p>
+                  <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                    {user
+                      ? `Currently signed in as ${user.email}. Please authenticate with Google to verify your email identity and unlock event registration.`
+                      : event.event_type === 'PAID'
+                        ? `Google Sign-In is required to reserve 1 of ${availSeats} available seats and complete Rs. ${event.registration_fee} payment.`
+                        : 'Google Sign-In is required before registration. Your verified name, email, and photo will be populated automatically.'}
+                  </p>
                 </div>
 
-                <GoogleSignInButton label="Continue with Google to Register" />
-
-                <div className="relative flex py-1 items-center">
-                  <div className="flex-grow border-t border-slate-200 dark:border-slate-800" />
-                  <span className="flex-shrink mx-3 text-xs text-slate-400">or</span>
-                  <div className="flex-grow border-t border-slate-200 dark:border-slate-800" />
-                </div>
-
-                <button
-                  type="button"
-                  onClick={() => onNavigate('auth', { redirectEventId: event.id })}
-                  className="w-full rounded-lg bg-slate-900 dark:bg-white text-white dark:text-slate-900 px-4 py-2.5 text-sm font-semibold hover:opacity-90 cursor-pointer"
-                >
-                  Sign In / Register with Email & Password
-                </button>
+                <GoogleSignInButton
+                  label={user ? 'Verify with Google to Register' : 'Continue with Google to Register'}
+                  onSuccess={() => void loadDetail()}
+                />
               </div>
             ) : (
               <form onSubmit={handleRegister} className="space-y-4">
-                <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 flex items-center gap-3 text-xs">
-                  <ShieldCheck className="h-4 w-4 text-emerald-600 shrink-0" />
-                  <div className="min-w-0">
+                <div className="rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/25 p-3 flex items-center gap-3 text-xs">
+                  {user!.avatar_url ? (
+                    <img
+                      src={user!.avatar_url}
+                      alt={user!.name}
+                      referrerPolicy="no-referrer"
+                      className="h-9 w-9 rounded-full object-cover border border-emerald-300 dark:border-emerald-700 shrink-0"
+                    />
+                  ) : (
+                    <ShieldCheck className="h-5 w-5 text-emerald-600 shrink-0" />
+                  )}
+                  <div className="min-w-0 flex-1">
                     <p className="font-semibold text-slate-900 dark:text-white truncate">
-                      Signed in as {user.name}
+                      {user!.name}
                     </p>
-                    <p className="text-slate-500 truncate">{user.email}</p>
+                    <p className="text-slate-600 dark:text-slate-300 truncate">{user!.email}</p>
                   </div>
+                  <span className="inline-flex items-center gap-1 rounded bg-emerald-600 text-white px-2 py-0.5 text-[10px] font-semibold shrink-0">
+                    <ShieldCheck className="h-3 w-3" />
+                    Google Verified
+                  </span>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div className="sm:col-span-2">
                     <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                      Student Full Name
+                      Student Full Name (from Google Account)
                     </label>
                     <input
                       type="text"
@@ -1083,6 +1300,19 @@ export function EventDetailPage({ eventId, onNavigate, onEventsChanged }: EventD
                       onChange={(e) => setStudentName(e.target.value)}
                       required
                       className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                    />
+                  </div>
+
+                  <div className="sm:col-span-2">
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Verified Google Email (One registration per email)
+                    </label>
+                    <input
+                      type="email"
+                      value={user!.email}
+                      readOnly
+                      aria-readonly="true"
+                      className="w-full rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900/70 px-3 py-2 text-sm text-slate-700 dark:text-slate-300 cursor-not-allowed"
                     />
                   </div>
 

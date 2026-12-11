@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Calendar, ChevronLeft, ChevronRight, Grid3X3, MapPin, Search, Users } from 'lucide-react';
 import { EventVisual } from '../components/EventVisual.tsx';
+import { StarRatingDisplay } from '../components/StarRating.tsx';
 import type { AppPage, CampusEvent, Category } from '../types.ts';
 
 interface ExploreEventsPageProps {
@@ -439,6 +440,16 @@ export function ExploreEventsPage({
                           · {ev.participation_type}
                         </span>
                       </p>
+                      {((ev.feedback_count || 0) > 0 || ev.status === 'Completed') && (
+                        <div className="pt-0.5">
+                          <StarRatingDisplay
+                            rating={ev.avg_rating}
+                            count={ev.feedback_count}
+                            size="xs"
+                            emptyLabel="No reviews yet"
+                          />
+                        </div>
+                      )}
                     </div>
                   </div>
                 </div>
