@@ -132,17 +132,120 @@ let databaseReady = false;
 let initPromise: Promise<void> | null = null;
 let lastInitError: string | null = null;
 
+export const CORE_REQUIRED_PUBLIC_TABLES = [
+  'users',
+  'sessions',
+  'oauth_tickets',
+  'categories',
+  'events',
+  'event_payment_configs',
+  'registrations',
+  'seat_reservations',
+  'payments',
+  'team_members',
+  'results',
+  'certificates',
+  'notifications',
+  'feedback',
+  'contact_messages',
+  'audit_logs',
+  'app_settings',
+] as const;
+
+export const OPTIONAL_PUBLIC_TABLES = ['payment_orders', 'website_reviews'] as const;
+export type OptionalPublicTable = (typeof OPTIONAL_PUBLIC_TABLES)[number];
+
+const optionalTableAvailability: Record<OptionalPublicTable, boolean> = {
+  payment_orders: false,
+  website_reviews: false,
+};
+
+export function getOptionalTableAvailability(): Record<OptionalPublicTable, boolean> {
+  return { ...optionalTableAvailability };
+}
+
+export async function ensureOptionalTableAvailable(
+  tableName: OptionalPublicTable,
+  client?: PoolClient
+): Promise<boolean> {
+  if (optionalTableAvailability[tableName]) return true;
+  if (!isDatabaseConfigured()) return false;
+  const row = await queryOne<{ available: boolean }>(
+    `
+    SELECT
+      (to_regclass('public.' || quote_ident($1)) IS NOT NULL)
+      AND has_table_privilege(current_user, 'public.' || quote_ident($1), 'SELECT') AS available
+  `,
+    [tableName],
+    client
+  );
+  const available = Boolean(row?.available);
+  if (available) {
+    optionalTableAvailability[tableName] = true;
+  }
+  return available;
+}
+
+let feedbackModerationColumnsAvailable = false;
+let paymentGatewayColumnsAvailable = false;
+
+export async function ensureFeedbackModerationColumnsAvailable(
+  client?: PoolClient
+): Promise<boolean> {
+  if (feedbackModerationColumnsAvailable) return true;
+  if (!isDatabaseConfigured()) return false;
+  const row = await queryOne<{ col_count: number }>(
+    `
+    SELECT COUNT(*)::int AS col_count
+    FROM information_schema.columns
+    WHERE table_schema = 'public'
+      AND table_name = 'feedback'
+      AND column_name = ANY($1::text[])
+  `,
+    [['moderation_status', 'moderated_by', 'moderated_at', 'moderation_reason', 'updated_at']],
+    client
+  );
+  if ((row?.col_count ?? 0) === 5) {
+    feedbackModerationColumnsAvailable = true;
+  }
+  return feedbackModerationColumnsAvailable;
+}
+
+export async function ensurePaymentGatewayColumnsAvailable(
+  client?: PoolClient
+): Promise<boolean> {
+  if (paymentGatewayColumnsAvailable) return true;
+  if (!isDatabaseConfigured()) return false;
+  const row = await queryOne<{ col_count: number }>(
+    `
+    SELECT COUNT(*)::int AS col_count
+    FROM information_schema.columns
+    WHERE table_schema = 'public'
+      AND table_name = 'payments'
+      AND column_name = ANY($1::text[])
+  `,
+    [['payment_gateway', 'gateway_order_id']],
+    client
+  );
+  if ((row?.col_count ?? 0) === 2) {
+    paymentGatewayColumnsAvailable = true;
+  }
+  return paymentGatewayColumnsAvailable;
+}
+
 export function getDatabaseHealthState(): {
   configured: boolean;
   ready: boolean;
   initializing: boolean;
   error: string | null;
+  optionalTables: Record<OptionalPublicTable, boolean>;
 } {
   return {
     configured: isDatabaseConfigured(),
     ready: databaseReady,
     initializing: Boolean(initPromise) && !databaseReady,
     error: lastInitError,
+    optionalTables: getOptionalTableAvailability(),
   };
 }
 
@@ -168,23 +271,83 @@ export async function ensureDatabaseInitialized(): Promise<void> {
   return initPromise;
 }
 
-export async function initDatabase(): Promise<void> {
-  if (!isDatabaseConfigured()) {
-    if (process.env.NODE_ENV === 'production') {
-      console.error(
-        '[CampusPulse] FATAL: DATABASE_URL environment variable is missing in production. Database-backed routes will return HTTP 503 until DATABASE_URL is configured.'
-      );
-    } else {
-      console.warn(
-        '[CampusPulse] DATABASE_URL is not set. PostgreSQL initialization skipped in development until DATABASE_URL is configured.'
-      );
-    }
-    return;
+export async function verifyRequiredPublicTablesReadOnly(): Promise<{
+  verifiedTables: string[];
+  missingOptionalTables: OptionalPublicTable[];
+  optionalTables: Record<OptionalPublicTable, boolean>;
+}> {
+  const allTablesToCheck = [...CORE_REQUIRED_PUBLIC_TABLES, ...OPTIONAL_PUBLIC_TABLES];
+  const rows = await query<{
+    table_name: string;
+    exists_in_public: boolean;
+    can_select: boolean;
+  }>(
+    `
+    SELECT
+      t AS table_name,
+      (to_regclass('public.' || quote_ident(t)) IS NOT NULL) AS exists_in_public,
+      CASE
+        WHEN to_regclass('public.' || quote_ident(t)) IS NOT NULL
+        THEN has_table_privilege(current_user, 'public.' || quote_ident(t), 'SELECT')
+        ELSE false
+      END AS can_select
+    FROM unnest($1::text[]) AS t
+  `,
+    [allTablesToCheck]
+  );
+
+  const rowByName = new Map(rows.map((r) => [r.table_name, r]));
+
+  const missingCore = CORE_REQUIRED_PUBLIC_TABLES.filter(
+    (t) => !rowByName.get(t)?.exists_in_public
+  );
+  if (missingCore.length > 0) {
+    throw new Error(
+      `Missing required table(s) in schema public: ${missingCore.join(', ')}. Provision the Neon public schema with an owner role before starting the runtime service.`
+    );
   }
 
-  // Verify live connection to Neon PostgreSQL
-  await query('SELECT 1');
+  const unreadableCore = CORE_REQUIRED_PUBLIC_TABLES.filter(
+    (t) => !rowByName.get(t)?.can_select
+  );
+  if (unreadableCore.length > 0) {
+    throw new Error(
+      `Least-privilege runtime role lacks SELECT permission on public table(s): ${unreadableCore.join(', ')}.`
+    );
+  }
 
+  const missingOptionalTables: OptionalPublicTable[] = [];
+  for (const optTable of OPTIONAL_PUBLIC_TABLES) {
+    const info = rowByName.get(optTable);
+    const available = Boolean(info?.exists_in_public && info?.can_select);
+    optionalTableAvailability[optTable] = available;
+    if (!available) {
+      missingOptionalTables.push(optTable);
+    }
+  }
+
+  if (missingOptionalTables.length > 0) {
+    console.warn(
+      `[CampusPulse] Optional table(s) not yet provisioned or readable in schema public: ${missingOptionalTables.join(', ')}. Related optional features will remain inactive until provisioned.`
+    );
+  }
+
+  await Promise.all([
+    ensureFeedbackModerationColumnsAvailable(),
+    ensurePaymentGatewayColumnsAvailable(),
+  ]);
+
+  return {
+    verifiedTables: [
+      ...CORE_REQUIRED_PUBLIC_TABLES,
+      ...OPTIONAL_PUBLIC_TABLES.filter((t) => optionalTableAvailability[t]),
+    ],
+    missingOptionalTables,
+    optionalTables: getOptionalTableAvailability(),
+  };
+}
+
+async function bootstrapSchemaDdlForLocalDev(): Promise<void> {
   await execute(`
     CREATE TABLE IF NOT EXISTS users (
       id SERIAL PRIMARY KEY,
@@ -474,10 +637,7 @@ export async function initDatabase(): Promise<void> {
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
     );
-  `);
 
-  // Safe batched column ensures on existing Neon public schema tables
-  await execute(`
     ALTER TABLE events ADD COLUMN IF NOT EXISTS unlimited_capacity INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE events ADD COLUMN IF NOT EXISTS event_type TEXT NOT NULL DEFAULT 'FREE';
     ALTER TABLE events ADD COLUMN IF NOT EXISTS reservation_minutes INTEGER NOT NULL DEFAULT 15;
@@ -492,9 +652,7 @@ export async function initDatabase(): Promise<void> {
     ALTER TABLE feedback ADD COLUMN IF NOT EXISTS moderation_reason TEXT;
     ALTER TABLE feedback ADD COLUMN IF NOT EXISTS updated_at TEXT;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS firebase_uid TEXT;
-  `);
 
-  await execute(`
     CREATE INDEX IF NOT EXISTS idx_events_date ON events(event_date);
     CREATE INDEX IF NOT EXISTS idx_events_status ON events(status);
     CREATE INDEX IF NOT EXISTS idx_reg_event_user ON registrations(event_id, user_id);
@@ -515,13 +673,45 @@ export async function initDatabase(): Promise<void> {
     CREATE INDEX IF NOT EXISTS idx_website_reviews_status
       ON website_reviews(moderation_status, created_at DESC);
   `);
+}
 
-  // Backfill payment_submission_id in a single SQL statement
-  await execute(`
-    UPDATE payments
-    SET payment_submission_id = 'CP-PAY-2026-' || lpad(id::text, 5, '0')
-    WHERE payment_submission_id IS NULL
-  `);
+export async function initDatabase(): Promise<void> {
+  if (!isDatabaseConfigured()) {
+    if (process.env.NODE_ENV === 'production') {
+      console.error(
+        '[CampusPulse] FATAL: DATABASE_URL environment variable is missing in production. Database-backed routes will return HTTP 503 until DATABASE_URL is configured.'
+      );
+    } else {
+      console.warn(
+        '[CampusPulse] DATABASE_URL is not set. PostgreSQL initialization skipped in development until DATABASE_URL is configured.'
+      );
+    }
+    return;
+  }
+
+  // Verify live connection to Neon PostgreSQL
+  await query('SELECT 1');
+
+  // Production and least-privilege runtime roles must never run DDL against schema public.
+  // Only allow optional local dev schema bootstrap when explicitly enabled outside production.
+  if (process.env.NODE_ENV !== 'production' && process.env.ALLOW_SCHEMA_DDL === 'true') {
+    await bootstrapSchemaDdlForLocalDev();
+  }
+
+  // Verify existing Neon public schema tables read-only
+  await verifyRequiredPublicTablesReadOnly();
+
+  // Backfill payment_submission_id only when legacy NULL rows exist (DML only)
+  const needsSubmissionIdBackfill = await queryOne<{ has_missing: boolean }>(
+    'SELECT EXISTS(SELECT 1 FROM payments WHERE payment_submission_id IS NULL) AS has_missing'
+  );
+  if (needsSubmissionIdBackfill?.has_missing) {
+    await execute(`
+      UPDATE payments
+      SET payment_submission_id = 'CP-PAY-2026-' || lpad(id::text, 5, '0')
+      WHERE payment_submission_id IS NULL
+    `);
+  }
 
   const settingRows = await query<{ key: string }>(
     `SELECT key FROM app_settings WHERE key = ANY($1::text[])`,
@@ -531,6 +721,8 @@ export async function initDatabase(): Promise<void> {
       'phonepe_upi_migrated',
       'website_reviews_seeded',
       'catalog_expansion_v2_seeded',
+      'catalog_expansion_v3_seeded',
+      'catalog_expansion_v4_seeded',
     ]]
   );
   const completedFlags = new Set(settingRows.map((r) => r.key));
@@ -549,6 +741,12 @@ export async function initDatabase(): Promise<void> {
   }
   if (!completedFlags.has('catalog_expansion_v2_seeded')) {
     await seedRealisticCatalogExpansion();
+  }
+  if (!completedFlags.has('catalog_expansion_v3_seeded')) {
+    await seedPaidAndFreeShowcaseV3();
+  }
+  if (!completedFlags.has('catalog_expansion_v4_seeded')) {
+    await seedShowcaseExpansionV4();
   }
 
   databaseReady = true;
@@ -1420,6 +1618,10 @@ async function seedWebsiteReviewsDefaults(): Promise<void> {
     "SELECT value FROM app_settings WHERE key = 'website_reviews_seeded'"
   );
   if (alreadySeeded) return;
+
+  if (!(await ensureOptionalTableAvailable('website_reviews'))) {
+    return;
+  }
 
   const existingCount = await queryOne<{ c: number }>(
     'SELECT COUNT(*)::int as c FROM website_reviews'
@@ -2508,8 +2710,8 @@ async function seedRealisticCatalogExpansion(): Promise<void> {
         await execute(
           `
           INSERT INTO feedback (
-            event_id, user_id, registration_id, rating, organization_rating, comments, suggestions, moderation_status, is_demo
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'APPROVED', 1)
+            event_id, user_id, registration_id, rating, organization_rating, comments, suggestions, is_demo
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, 1)
           ON CONFLICT (event_id, user_id) DO NOTHING
         `,
           [eventId, fb.st.id, fb.regId, fb.rating, fb.orgRating, fb.comments, fb.suggestions],
@@ -2562,30 +2764,996 @@ async function seedRealisticCatalogExpansion(): Promise<void> {
       },
     ];
 
-    for (const wr of webReviewSpecs) {
-      await execute(
-        `
-        INSERT INTO website_reviews (
-          user_id, google_sub, rating, feedback_text, suggestions, moderation_status, moderated_by, moderated_at, is_demo
-        ) VALUES ($1, NULL, $2, $3, $4, $5, $6, CASE WHEN $7 = 'APPROVED' THEN NOW()::text ELSE NULL END, 1)
-        ON CONFLICT (user_id) DO NOTHING
-      `,
-        [
-          wr.st.id,
-          wr.rating,
-          wr.text,
-          wr.suggestions,
-          wr.status,
-          wr.status === 'APPROVED' ? adminUser?.id ?? null : null,
-          wr.status,
-        ],
-        client
-      );
+    if (await ensureOptionalTableAvailable('website_reviews', client)) {
+      for (const wr of webReviewSpecs) {
+        await execute(
+          `
+          INSERT INTO website_reviews (
+            user_id, google_sub, rating, feedback_text, suggestions, moderation_status, moderated_by, moderated_at, is_demo
+          ) VALUES ($1, NULL, $2, $3, $4, $5, $6, CASE WHEN $7 = 'APPROVED' THEN NOW()::text ELSE NULL END, 1)
+          ON CONFLICT (user_id) DO NOTHING
+        `,
+          [
+            wr.st.id,
+            wr.rating,
+            wr.text,
+            wr.suggestions,
+            wr.status,
+            wr.status === 'APPROVED' ? adminUser?.id ?? null : null,
+            wr.status,
+          ],
+          client
+        );
+      }
     }
 
     await execute(
       `
       INSERT INTO app_settings (key, value) VALUES ('catalog_expansion_v2_seeded', '1')
+      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+    `,
+      [],
+      client
+    );
+  });
+}
+
+async function seedPaidAndFreeShowcaseV3(): Promise<void> {
+  const alreadySeeded = await queryOne<{ value: string }>(
+    "SELECT value FROM app_settings WHERE key = 'catalog_expansion_v3_seeded'"
+  );
+  if (alreadySeeded) return;
+
+  await withTransaction(async (client) => {
+    const organizerRow = await queryOne<{ id: number }>(
+      "SELECT id FROM users WHERE role IN ('ORGANIZER', 'ADMIN') ORDER BY id ASC LIMIT 1",
+      [],
+      client
+    );
+    const organizerId = organizerRow?.id ?? null;
+
+    const getCatId = async (slug: string): Promise<number | null> => {
+      const row = await queryOne<{ id: number }>(
+        'SELECT id FROM categories WHERE slug = $1',
+        [slug],
+        client
+      );
+      return row ? row.id : null;
+    };
+
+    const newEvents = [
+      {
+        title: 'BIET HackSprint 24H – Campus Innovation Hackathon',
+        slug: 'biet-hacksprint-24h-hackathon',
+        categorySlug: 'hackathons',
+        description:
+          '24-hour product engineering hackathon where cross-branch teams design, build, and pitch working campus and civic tech prototypes before an industry jury.',
+        eventDate: '2027-02-18',
+        startTime: '09:00',
+        endTime: '17:00',
+        venue: 'BIET Innovation & Incubation Centre',
+        regOpen: '2026-12-10',
+        regDeadline: '2027-02-14',
+        maxParticipants: 40,
+        unlimited: 0,
+        eventType: 'PAID' as const,
+        ptype: 'TEAM' as const,
+        minTeam: 2,
+        maxTeam: 4,
+        eligibility: 'Open to all B.E., B.Tech, and MCA student teams (2–4 members)',
+        rules: 'Fresh code built during the 24-hour sprint; live deployment and pitch deck required.',
+        fee: 300,
+        featured: 1,
+      },
+      {
+        title: 'CircuitForge – PCB & Embedded Debugging Jam',
+        slug: 'circuitforge-pcb-embedded-jam',
+        categorySlug: 'technical-events',
+        description:
+          'Free hands-on hardware troubleshooting and microcontroller interfacing challenge testing schematic reading, multimeter diagnostics, and firmware fixes.',
+        eventDate: '2027-02-02',
+        startTime: '10:00',
+        endTime: '15:30',
+        venue: 'ECE Analog & Digital Electronics Lab, BIET',
+        regOpen: '2026-12-10',
+        regDeadline: '2027-01-29',
+        maxParticipants: 60,
+        unlimited: 0,
+        eventType: 'FREE' as const,
+        ptype: 'INDIVIDUAL' as const,
+        minTeam: 1,
+        maxTeam: 1,
+        eligibility: 'Open to ECE, EEE, ISE, CSE, and Mechanical students',
+        rules: 'Oscilloscopes and breadboards provided at lab stations; bring your college ID card.',
+        fee: 0,
+        featured: 0,
+      },
+      {
+        title: 'BugBounty & Full-Stack Sprint 2027',
+        slug: 'bugbounty-fullstack-sprint-2027',
+        categorySlug: 'coding-competitions',
+        description:
+          'Two-round coding and debugging championship: spot security flaws and race conditions in Round 1, then ship resilient REST API features in Round 2.',
+        eventDate: '2027-02-09',
+        startTime: '09:30',
+        endTime: '16:00',
+        venue: 'ISE Software Engineering Lab, BIET',
+        regOpen: '2026-12-10',
+        regDeadline: '2027-02-05',
+        maxParticipants: 70,
+        unlimited: 0,
+        eventType: 'PAID' as const,
+        ptype: 'BOTH' as const,
+        minTeam: 1,
+        maxTeam: 2,
+        eligibility: 'Solo participants or pairs from any engineering semester',
+        rules: 'TypeScript, JavaScript, Python, or Java allowed; automated unit tests decide tiebreakers.',
+        fee: 120,
+        featured: 1,
+      },
+      {
+        title: 'UI/UX Design Systems & Figma Lab',
+        slug: 'ui-ux-design-systems-figma-lab',
+        categorySlug: 'workshops',
+        description:
+          'Free interactive design workshop covering component tokens, responsive grid layouts, accessible contrast, and rapid Figma prototyping for student developers.',
+        eventDate: '2027-01-26',
+        startTime: '10:00',
+        endTime: '14:00',
+        venue: 'BIET Seminar Hall 2, Academic Block',
+        regOpen: '2026-12-10',
+        regDeadline: '2027-01-23',
+        maxParticipants: 0,
+        unlimited: 1,
+        eventType: 'FREE' as const,
+        ptype: 'INDIVIDUAL' as const,
+        minTeam: 1,
+        maxTeam: 1,
+        eligibility: 'Open to all BIET students with an interest in product design',
+        rules: 'Bring a laptop with a free Figma browser or desktop account ready.',
+        fee: 0,
+        featured: 0,
+      },
+      {
+        title: 'BIET Premier Turf Cricket League',
+        slug: 'biet-premier-turf-cricket-league',
+        categorySlug: 'sports',
+        description:
+          'High-energy 8-over inter-departmental box cricket knockout championship featuring departmental squads under floodlights.',
+        eventDate: '2027-02-22',
+        startTime: '08:00',
+        endTime: '18:00',
+        venue: 'BIET Cricket Ground & Turf Arena',
+        regOpen: '2026-12-10',
+        regDeadline: '2027-02-17',
+        maxParticipants: 24,
+        unlimited: 0,
+        eventType: 'PAID' as const,
+        ptype: 'TEAM' as const,
+        minTeam: 6,
+        maxTeam: 8,
+        eligibility: 'Departmental squads of 6–8 BIET students',
+        rules: 'Standard 8-over knockout rules; sports attire and valid BIET ID cards mandatory.',
+        fee: 180,
+        featured: 0,
+      },
+      {
+        title: 'Unplugged Acoustics & Poetry Open Mic',
+        slug: 'unplugged-acoustics-poetry-open-mic',
+        categorySlug: 'cultural-events',
+        description:
+          'Free evening campus showcase celebrating acoustic vocals, instrumentalists, spoken-word poetry, and original songwriting in an intimate amphitheater setting.',
+        eventDate: '2027-01-30',
+        startTime: '16:30',
+        endTime: '19:30',
+        venue: 'BIET Open-Air Amphitheater',
+        regOpen: '2026-12-10',
+        regDeadline: '2027-01-27',
+        maxParticipants: 90,
+        unlimited: 0,
+        eventType: 'FREE' as const,
+        ptype: 'INDIVIDUAL' as const,
+        minTeam: 1,
+        maxTeam: 1,
+        eligibility: 'Open to all BIET students',
+        rules: '5-minute stage slot per performer; acoustic instruments only.',
+        fee: 0,
+        featured: 0,
+      },
+    ];
+
+    for (let idx = 0; idx < newEvents.length; idx++) {
+      const ev = newEvents[idx];
+      const existing = await queryOne<{ id: number }>(
+        'SELECT id FROM events WHERE slug = $1',
+        [ev.slug],
+        client
+      );
+      if (existing) continue;
+
+      const catId = await getCatId(ev.categorySlug);
+      if (!catId) continue;
+
+      const ins = await queryOne<{ id: number }>(
+        `
+        INSERT INTO events (
+          title, slug, description, image_url, category_id, organizer_id,
+          event_date, start_time, end_time, venue,
+          registration_open_date, registration_deadline, max_participants, unlimited_capacity, event_type,
+          participation_type, min_team_size, max_team_size,
+          eligibility, rules, contact_info, registration_fee,
+          status, approval_status, is_featured, is_demo
+        ) VALUES ($1, $2, $3, '', $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, '+91 9036341673', $20, 'Registration Open', 'APPROVED', $21, 1)
+        RETURNING id
+      `,
+        [
+          ev.title,
+          ev.slug,
+          ev.description,
+          catId,
+          organizerId,
+          ev.eventDate,
+          ev.startTime,
+          ev.endTime,
+          ev.venue,
+          ev.regOpen,
+          ev.regDeadline,
+          ev.maxParticipants,
+          ev.unlimited,
+          ev.eventType,
+          ev.ptype,
+          ev.minTeam,
+          ev.maxTeam,
+          ev.eligibility,
+          ev.rules,
+          ev.fee,
+          ev.featured,
+        ],
+        client
+      );
+
+      if (ins && ev.eventType === 'PAID') {
+        await execute(
+          `
+          INSERT INTO event_payment_configs (
+            event_id, upi_enabled, upi_id, upi_recipient_name, upi_qr_image, bank_enabled,
+            account_holder_name, bank_name, account_number, ifsc_code, branch_name, payment_instructions
+          ) VALUES ($1, 1, '9036341673@ybl', 'PhonePe UPI · CampusPulse BIET', '/assets/phonepe-qr.png', 1,
+            'Bapuji Institute of Engineering & Technology (Events)', 'Canara Bank', $2, 'CNRB0000542',
+            'Shamanur Road, Davangere', $3)
+          ON CONFLICT (event_id) DO NOTHING
+        `,
+          [
+            ins.id,
+            `054210100${4100 + idx}`,
+            `Scan PhonePe UPI QR or pay exact Rs. ${ev.fee} to 9036341673@ybl, then enter your 12-digit UTR number for Admin verification.`,
+          ],
+          client
+        );
+      }
+    }
+
+    await execute(
+      `
+      INSERT INTO app_settings (key, value) VALUES ('catalog_expansion_v3_seeded', '1')
+      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+    `,
+      [],
+      client
+    );
+  });
+}
+
+async function seedShowcaseExpansionV4(): Promise<void> {
+  const alreadySeeded = await queryOne<{ value: string }>(
+    "SELECT value FROM app_settings WHERE key = 'catalog_expansion_v4_seeded'"
+  );
+  if (alreadySeeded) return;
+
+  await withTransaction(async (client) => {
+    const organizerRow = await queryOne<{ id: number }>(
+      "SELECT id FROM users WHERE role IN ('ORGANIZER', 'ADMIN') ORDER BY id ASC LIMIT 1",
+      [],
+      client
+    );
+    const adminRow = await queryOne<{ id: number }>(
+      "SELECT id FROM users WHERE role = 'ADMIN' ORDER BY id ASC LIMIT 1",
+      [],
+      client
+    );
+    const organizerId = organizerRow?.id ?? null;
+    const adminId = adminRow?.id ?? organizerId;
+
+    const getCatId = async (slug: string): Promise<number | null> => {
+      const row = await queryOne<{ id: number }>(
+        'SELECT id FROM categories WHERE slug = $1',
+        [slug],
+        client
+      );
+      return row ? row.id : null;
+    };
+
+    const ensureStudent = async (spec: {
+      name: string;
+      email: string;
+      usn: string;
+      department: string;
+      semester: string;
+      phone: string;
+    }): Promise<{ id: number } & typeof spec> => {
+      const existing = await queryOne<{ id: number }>(
+        'SELECT id FROM users WHERE lower(email) = lower($1)',
+        [spec.email],
+        client
+      );
+      if (existing) {
+        return { ...spec, id: existing.id };
+      }
+      const ins = await queryOne<{ id: number }>(
+        `
+        INSERT INTO users (
+          name, email, password_hash, role, organizer_approved, usn, department, semester, phone,
+          auth_provider, is_active, is_demo
+        ) VALUES ($1, $2, NULL, 'STUDENT', 1, $3, $4, $5, $6, 'google', 1, 1)
+        RETURNING id
+      `,
+        [spec.name, spec.email, spec.usn, spec.department, spec.semester, spec.phone],
+        client
+      );
+      return { ...spec, id: ins!.id };
+    };
+
+    const studentSpecs = [
+      {
+        name: 'Aditi Deshpande',
+        email: 'aditi.4bd23cs011@bietdvg.edu',
+        usn: '4BD23CS011',
+        department: 'Computer Science & Engineering',
+        semester: '5th Sem',
+        phone: '+91 9845310101',
+      },
+      {
+        name: 'Chetan Nayak',
+        email: 'chetan.4bd22me018@bietdvg.edu',
+        usn: '4BD22ME018',
+        department: 'Mechanical Engineering',
+        semester: '7th Sem',
+        phone: '+91 9845310102',
+      },
+      {
+        name: 'Nandini Gowda',
+        email: 'nandini.4bd23ee024@bietdvg.edu',
+        usn: '4BD23EE024',
+        department: 'Electrical & Electronics',
+        semester: '5th Sem',
+        phone: '+91 9845310103',
+      },
+      {
+        name: 'Rakshith Kumar',
+        email: 'rakshith.4bd23cv031@bietdvg.edu',
+        usn: '4BD23CV031',
+        department: 'Civil Engineering',
+        semester: '5th Sem',
+        phone: '+91 9845310104',
+      },
+      {
+        name: 'Shreya Hegde',
+        email: 'shreya.4bd24mc007@bietdvg.edu',
+        usn: '4BD24MC007',
+        department: 'MCA',
+        semester: '3rd Sem',
+        phone: '+91 9845310105',
+      },
+      {
+        name: 'Tejas Gowda',
+        email: 'tejas.4bd24ai021@bietdvg.edu',
+        usn: '4BD24AI021',
+        department: 'AI & Machine Learning',
+        semester: '3rd Sem',
+        phone: '+91 9845310106',
+      },
+      {
+        name: 'Ishaan Joshi',
+        email: 'ishaan.4bd22ec055@bietdvg.edu',
+        usn: '4BD22EC055',
+        department: 'Electronics & Communication',
+        semester: '7th Sem',
+        phone: '+91 9845310107',
+      },
+      {
+        name: 'Bhavana Shetty',
+        email: 'bhavana.4bd23is062@bietdvg.edu',
+        usn: '4BD23IS062',
+        department: 'Information Science & Engineering',
+        semester: '5th Sem',
+        phone: '+91 9845310108',
+      },
+      {
+        name: 'Vikramaditya R',
+        email: 'vikram.4bd22cs084@bietdvg.edu',
+        usn: '4BD22CS084',
+        department: 'Computer Science & Engineering',
+        semester: '7th Sem',
+        phone: '+91 9845310109',
+      },
+      {
+        name: 'Kavya Murthy',
+        email: 'kavya.4bd23ee040@bietdvg.edu',
+        usn: '4BD23EE040',
+        department: 'Electrical & Electronics',
+        semester: '5th Sem',
+        phone: '+91 9845310110',
+      },
+      {
+        name: 'Suhas Bhat',
+        email: 'suhas.4bd24me029@bietdvg.edu',
+        usn: '4BD24ME029',
+        department: 'Mechanical Engineering',
+        semester: '3rd Sem',
+        phone: '+91 9845310111',
+      },
+      {
+        name: 'Tanvi Kulkarni',
+        email: 'tanvi.4bd23is089@bietdvg.edu',
+        usn: '4BD23IS089',
+        department: 'Information Science & Engineering',
+        semester: '5th Sem',
+        phone: '+91 9845310112',
+      },
+    ];
+
+    const students: Array<(typeof studentSpecs)[number] & { id: number }> = [];
+    for (const s of studentSpecs) {
+      students.push(await ensureStudent(s));
+    }
+
+    const newEvents = [
+      {
+        title: 'GenAI & LLM Agent Buildathon',
+        slug: 'genai-llm-agent-buildathon-2027',
+        categorySlug: 'hackathons',
+        description:
+          'Collaborative AI buildathon where cross-department squads create grounded student productivity, campus helpdesk, and developer workflow agents with live demo judging.',
+        eventDate: '2027-03-06',
+        startTime: '09:00',
+        endTime: '18:00',
+        venue: 'BIET Innovation & Incubation Centre',
+        regOpen: '2026-12-12',
+        regDeadline: '2027-03-02',
+        maxParticipants: 48,
+        unlimited: 0,
+        eventType: 'PAID' as const,
+        ptype: 'TEAM' as const,
+        minTeam: 2,
+        maxTeam: 4,
+        eligibility: 'Open to all B.E., B.Tech, and MCA student teams (2–4 members)',
+        rules: 'Working prototype, architecture slide, and live inference walkthrough required.',
+        fee: 250,
+        status: 'Registration Open',
+        featured: 1,
+      },
+      {
+        title: 'CodeCraft DSA Night Sprint',
+        slug: 'codecraft-dsa-night-sprint-2027',
+        categorySlug: 'coding-competitions',
+        description:
+          'Free fast-paced 2-hour algorithmic contest spanning graphs, dynamic programming, greedy optimization, and string matching on the campus judge.',
+        eventDate: '2027-02-12',
+        startTime: '17:30',
+        endTime: '20:00',
+        venue: 'ISE Programming Lab 1 & 2, BIET',
+        regOpen: '2026-12-12',
+        regDeadline: '2027-02-09',
+        maxParticipants: 0,
+        unlimited: 1,
+        eventType: 'FREE' as const,
+        ptype: 'INDIVIDUAL' as const,
+        minTeam: 1,
+        maxTeam: 1,
+        eligibility: 'Open to all BIET undergraduate and MCA students',
+        rules: 'C++, Java, Python 3, and JavaScript permitted; standard ICPC penalty scoring.',
+        fee: 0,
+        status: 'Registration Open',
+        featured: 1,
+      },
+      {
+        title: 'CAD-Forge – 3D Modeling & Structural Design',
+        slug: 'cad-forge-3d-modeling-challenge-2027',
+        categorySlug: 'technical-events',
+        description:
+          'Hands-on precision engineering contest challenging Mechanical, Civil, and ECE teams to draft, simulate, and present a manufacturable assembly within 3 hours.',
+        eventDate: '2027-02-26',
+        startTime: '09:30',
+        endTime: '15:30',
+        venue: 'Mechanical CAD/CAM Centre, BIET',
+        regOpen: '2026-12-12',
+        regDeadline: '2027-02-22',
+        maxParticipants: 50,
+        unlimited: 0,
+        eventType: 'PAID' as const,
+        ptype: 'BOTH' as const,
+        minTeam: 1,
+        maxTeam: 2,
+        eligibility: 'Open to Mechanical, Civil, ECE, and EEE students',
+        rules: 'SolidWorks, AutoCAD, or Fusion 360 workstations provided; export STEP and PDF drawings.',
+        fee: 100,
+        status: 'Registration Open',
+        featured: 0,
+      },
+      {
+        title: 'BIET Badminton & Table Tennis Open',
+        slug: 'biet-badminton-table-tennis-open-2027',
+        categorySlug: 'sports',
+        description:
+          'Free inter-departmental indoor racquet sports championship featuring singles and doubles knockout brackets across four indoor courts.',
+        eventDate: '2027-02-15',
+        startTime: '08:30',
+        endTime: '17:00',
+        venue: 'BIET Indoor Sports Stadium',
+        regOpen: '2026-12-12',
+        regDeadline: '2027-02-11',
+        maxParticipants: 80,
+        unlimited: 0,
+        eventType: 'FREE' as const,
+        ptype: 'BOTH' as const,
+        minTeam: 1,
+        maxTeam: 2,
+        eligibility: 'All BIET students with valid college ID card',
+        rules: 'Non-marking court shoes required; BWF and ITTF knockout scoring rules apply.',
+        fee: 0,
+        status: 'Registration Open',
+        featured: 0,
+      },
+      {
+        title: 'CyberDefense & CTF Championship 2026',
+        slug: 'cyberdefense-ctf-championship-2026',
+        categorySlug: 'coding-competitions',
+        description:
+          'Jeopardy-style capture-the-flag tournament testing web security, cryptography, reverse engineering, forensics, and Linux privilege escalation.',
+        eventDate: '2026-12-06',
+        startTime: '09:30',
+        endTime: '16:30',
+        venue: 'CSE Systems & Security Lab, BIET',
+        regOpen: '2026-11-18',
+        regDeadline: '2026-12-03',
+        maxParticipants: 45,
+        unlimited: 0,
+        eventType: 'PAID' as const,
+        ptype: 'TEAM' as const,
+        minTeam: 2,
+        maxTeam: 3,
+        eligibility: 'Teams of 2–3 students from any engineering or MCA semester',
+        rules: 'Flag sharing and attacking scoring infrastructure are strictly prohibited.',
+        fee: 150,
+        status: 'Completed',
+        featured: 1,
+      },
+      {
+        title: 'Rhythm & Frame – Campus Short Film Showcase',
+        slug: 'rhythm-frame-campus-short-film-2026',
+        categorySlug: 'cultural-events',
+        description:
+          'Annual student filmmaking festival celebrating original campus storytelling, cinematography, sound design, and live director Q&A sessions.',
+        eventDate: '2026-12-09',
+        startTime: '14:00',
+        endTime: '19:00',
+        venue: 'S.S. Mallikarjun Cultural Auditorium, BIET',
+        regOpen: '2026-11-20',
+        regDeadline: '2026-12-05',
+        maxParticipants: 60,
+        unlimited: 0,
+        eventType: 'FREE' as const,
+        ptype: 'TEAM' as const,
+        minTeam: 2,
+        maxTeam: 4,
+        eligibility: 'Open to all BIET departments (2–4 members per crew)',
+        rules: 'Runtime 3–7 minutes in 1080p MP4 format with original or licensed audio only.',
+        fee: 0,
+        status: 'Completed',
+        featured: 0,
+      },
+    ];
+
+    const eventIdBySlug = new Map<string, { id: number; eventType: 'FREE' | 'PAID'; fee: number; title: string; eventDate: string }>();
+
+    const existingEvents = await query<{
+      id: number;
+      slug: string;
+      event_type: 'FREE' | 'PAID';
+      registration_fee: number;
+      title: string;
+      event_date: string;
+    }>(
+      'SELECT id, slug, event_type, registration_fee, title, event_date FROM events',
+      [],
+      client
+    );
+    for (const row of existingEvents) {
+      eventIdBySlug.set(row.slug, {
+        id: row.id,
+        eventType: row.event_type,
+        fee: row.registration_fee,
+        title: row.title,
+        eventDate: row.event_date,
+      });
+    }
+
+    for (let idx = 0; idx < newEvents.length; idx++) {
+      const ev = newEvents[idx];
+      if (eventIdBySlug.has(ev.slug)) continue;
+
+      const catId = await getCatId(ev.categorySlug);
+      if (!catId) continue;
+
+      const ins = await queryOne<{ id: number }>(
+        `
+        INSERT INTO events (
+          title, slug, description, image_url, category_id, organizer_id,
+          event_date, start_time, end_time, venue,
+          registration_open_date, registration_deadline, max_participants, unlimited_capacity, event_type,
+          participation_type, min_team_size, max_team_size,
+          eligibility, rules, contact_info, registration_fee,
+          status, approval_status, is_featured, is_demo
+        ) VALUES ($1, $2, $3, '', $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, '+91 9036341673', $20, $21, 'APPROVED', $22, 1)
+        RETURNING id
+      `,
+        [
+          ev.title,
+          ev.slug,
+          ev.description,
+          catId,
+          organizerId,
+          ev.eventDate,
+          ev.startTime,
+          ev.endTime,
+          ev.venue,
+          ev.regOpen,
+          ev.regDeadline,
+          ev.maxParticipants,
+          ev.unlimited,
+          ev.eventType,
+          ev.ptype,
+          ev.minTeam,
+          ev.maxTeam,
+          ev.eligibility,
+          ev.rules,
+          ev.fee,
+          ev.status,
+          ev.featured,
+        ],
+        client
+      );
+
+      if (ins) {
+        eventIdBySlug.set(ev.slug, {
+          id: ins.id,
+          eventType: ev.eventType,
+          fee: ev.fee,
+          title: ev.title,
+          eventDate: ev.eventDate,
+        });
+
+        if (ev.eventType === 'PAID') {
+          await execute(
+            `
+            INSERT INTO event_payment_configs (
+              event_id, upi_enabled, upi_id, upi_recipient_name, upi_qr_image, bank_enabled,
+              account_holder_name, bank_name, account_number, ifsc_code, branch_name, payment_instructions
+            ) VALUES ($1, 1, '9036341673@ybl', 'PhonePe UPI · CampusPulse BIET', '/assets/phonepe-qr.png', 1,
+              'Bapuji Institute of Engineering & Technology (Events)', 'Canara Bank', $2, 'CNRB0000542',
+              'Shamanur Road, Davangere', $3)
+            ON CONFLICT (event_id) DO NOTHING
+          `,
+            [
+              ins.id,
+              `054210100${4500 + idx}`,
+              `Scan PhonePe UPI QR or pay exact Rs. ${ev.fee} to 9036341673@ybl, then enter your 12-digit UTR number for Admin verification.`,
+            ],
+            client
+          );
+        }
+      }
+    }
+
+    let paySeq = 400;
+    const ensureReg = async (
+      slug: string,
+      st: (typeof students)[number],
+      opts: {
+        mode?: 'INDIVIDUAL' | 'TEAM';
+        teamName?: string | null;
+        teamSize?: number;
+        attended?: boolean;
+        paymentStatus?: 'NOT_REQUIRED' | 'VERIFIED' | 'SUBMITTED';
+      } = {}
+    ): Promise<number | null> => {
+      const ev = eventIdBySlug.get(slug);
+      if (!ev) return null;
+
+      const existing = await queryOne<{ id: number }>(
+        'SELECT id FROM registrations WHERE event_id = $1 AND user_id = $2',
+        [ev.id, st.id],
+        client
+      );
+      if (existing) return existing.id;
+
+      const code = `CP-V4-${ev.id}-${st.id}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+      const qrSecret = crypto.randomBytes(8).toString('hex');
+      const mode = opts.mode || (opts.teamName ? 'TEAM' : 'INDIVIDUAL');
+      const payStatus =
+        ev.eventType === 'FREE' ? 'NOT_REQUIRED' : opts.paymentStatus || 'VERIFIED';
+      const regStatus =
+        ev.eventType === 'PAID' && payStatus === 'SUBMITTED' ? 'PENDING' : 'CONFIRMED';
+
+      const ins = await queryOne<{ id: number }>(
+        `
+        INSERT INTO registrations (
+          registration_code, qr_secret, event_id, user_id,
+          student_name, usn, email, department, semester, phone,
+          participation_mode, team_name, team_leader, team_size,
+          status, payment_status, attendance_marked, attendance_marked_at, attendance_marked_by, is_demo
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, 1)
+        RETURNING id
+      `,
+        [
+          code,
+          qrSecret,
+          ev.id,
+          st.id,
+          st.name,
+          st.usn,
+          st.email,
+          st.department,
+          st.semester,
+          st.phone,
+          mode,
+          opts.teamName || null,
+          mode === 'TEAM' ? st.name : null,
+          opts.teamSize || (mode === 'TEAM' ? 2 : 1),
+          regStatus,
+          payStatus,
+          opts.attended ? 1 : 0,
+          opts.attended ? new Date().toISOString() : null,
+          opts.attended ? organizerId : null,
+        ],
+        client
+      );
+
+      if (ins && ev.eventType === 'PAID') {
+        paySeq += 1;
+        const utr = `43461290${String(paySeq).padStart(4, '0')}`;
+        const verStatus = payStatus === 'VERIFIED' ? 'VERIFIED' : 'SUBMITTED';
+        await execute(
+          `
+          INSERT INTO payments (
+            payment_submission_id, registration_id, event_id, user_id,
+            payment_method, amount, transaction_reference,
+            verification_status, verified_by, verified_at, admin_notes, is_demo
+          ) VALUES ($1, $2, $3, $4, 'UPI', $5, $6, $7, $8, $9, $10, 1)
+        `,
+          [
+            `CP-PAY-2026-V4-${String(paySeq).padStart(3, '0')}`,
+            ins.id,
+            ev.id,
+            st.id,
+            ev.fee,
+            utr,
+            verStatus,
+            verStatus === 'VERIFIED' ? adminId : null,
+            verStatus === 'VERIFIED' ? new Date().toISOString() : null,
+            verStatus === 'VERIFIED'
+              ? 'Demo verified PhonePe UPI payment (showcase data)'
+              : 'Awaiting admin PhonePe UPI UTR verification (showcase data)',
+          ],
+          client
+        );
+      }
+
+      return ins ? ins.id : null;
+    };
+
+    // Completed showcase events registrations
+    const ctfRegs = [
+      await ensureReg('cyberdefense-ctf-championship-2026', students[0], { mode: 'TEAM', teamName: 'ZeroDaySquad', teamSize: 3, attended: true, paymentStatus: 'VERIFIED' }),
+      await ensureReg('cyberdefense-ctf-championship-2026', students[6], { mode: 'TEAM', teamName: 'PacketBreakers', teamSize: 2, attended: true, paymentStatus: 'VERIFIED' }),
+      await ensureReg('cyberdefense-ctf-championship-2026', students[4], { mode: 'TEAM', teamName: 'CipherCraft', teamSize: 3, attended: true, paymentStatus: 'VERIFIED' }),
+      await ensureReg('cyberdefense-ctf-championship-2026', students[8], { mode: 'TEAM', teamName: 'ShellMatrix', teamSize: 2, attended: true, paymentStatus: 'VERIFIED' }),
+    ];
+
+    const filmRegs = [
+      await ensureReg('rhythm-frame-campus-short-film-2026', students[1], { mode: 'TEAM', teamName: 'FrameForge', teamSize: 4, attended: true }),
+      await ensureReg('rhythm-frame-campus-short-film-2026', students[2], { mode: 'TEAM', teamName: 'LensCraft', teamSize: 3, attended: true }),
+      await ensureReg('rhythm-frame-campus-short-film-2026', students[3], { mode: 'TEAM', teamName: 'CampusCut', teamSize: 3, attended: true }),
+      await ensureReg('rhythm-frame-campus-short-film-2026', students[11], { mode: 'TEAM', teamName: 'CinePulse', teamSize: 2, attended: true }),
+      await ensureReg('rhythm-frame-campus-short-film-2026', students[5], { mode: 'TEAM', teamName: 'ShutterLab', teamSize: 2, attended: true }),
+    ];
+
+    // New open showcase events registrations
+    await ensureReg('genai-llm-agent-buildathon-2027', students[0], { mode: 'TEAM', teamName: 'AgentWorks', teamSize: 3, paymentStatus: 'VERIFIED' });
+    await ensureReg('genai-llm-agent-buildathon-2027', students[5], { mode: 'TEAM', teamName: 'VectorMinds', teamSize: 4, paymentStatus: 'VERIFIED' });
+    await ensureReg('genai-llm-agent-buildathon-2027', students[7], { mode: 'TEAM', teamName: 'PromptCraft', teamSize: 2, paymentStatus: 'SUBMITTED' });
+
+    await ensureReg('codecraft-dsa-night-sprint-2027', students[8]);
+    await ensureReg('codecraft-dsa-night-sprint-2027', students[4]);
+    await ensureReg('codecraft-dsa-night-sprint-2027', students[11]);
+    await ensureReg('codecraft-dsa-night-sprint-2027', students[7]);
+
+    await ensureReg('cad-forge-3d-modeling-challenge-2027', students[1], { mode: 'TEAM', teamName: 'SolidDesign', teamSize: 2, paymentStatus: 'VERIFIED' });
+    await ensureReg('cad-forge-3d-modeling-challenge-2027', students[3], { mode: 'INDIVIDUAL', paymentStatus: 'VERIFIED' });
+    await ensureReg('cad-forge-3d-modeling-challenge-2027', students[10], { mode: 'INDIVIDUAL', paymentStatus: 'SUBMITTED' });
+
+    await ensureReg('biet-badminton-table-tennis-open-2027', students[9], { mode: 'INDIVIDUAL' });
+    await ensureReg('biet-badminton-table-tennis-open-2027', students[10], { mode: 'TEAM', teamName: 'SmashDuo', teamSize: 2 });
+    await ensureReg('biet-badminton-table-tennis-open-2027', students[2], { mode: 'INDIVIDUAL' });
+
+    // Populate previously empty showcase events so every card shows active student participation
+    await ensureReg('unplugged-acoustics-poetry-open-mic', students[11]);
+    await ensureReg('unplugged-acoustics-poetry-open-mic', students[9]);
+    await ensureReg('unplugged-acoustics-poetry-open-mic', students[3]);
+
+    await ensureReg('circuitforge-pcb-embedded-jam', students[6]);
+    await ensureReg('circuitforge-pcb-embedded-jam', students[2]);
+    await ensureReg('circuitforge-pcb-embedded-jam', students[10]);
+
+    await ensureReg('ai-innovation-challenge', students[5], { mode: 'TEAM', teamName: 'DeepCampus', teamSize: 3 });
+    await ensureReg('ai-innovation-challenge', students[0], { mode: 'TEAM', teamName: 'NeuralGrid', teamSize: 3 });
+    await ensureReg('ai-innovation-challenge', students[4], { mode: 'TEAM', teamName: 'VisionMCA', teamSize: 2 });
+
+    await ensureReg('bugbounty-fullstack-sprint-2027', students[8], { mode: 'INDIVIDUAL', paymentStatus: 'VERIFIED' });
+    await ensureReg('bugbounty-fullstack-sprint-2027', students[7], { mode: 'TEAM', teamName: 'PatchMasters', teamSize: 2, paymentStatus: 'VERIFIED' });
+
+    await ensureReg('biet-hacksprint-24h-hackathon', students[0], { mode: 'TEAM', teamName: 'BIETBuilders', teamSize: 4, paymentStatus: 'VERIFIED' });
+    await ensureReg('biet-hacksprint-24h-hackathon', students[11], { mode: 'TEAM', teamName: 'CloudNine', teamSize: 3, paymentStatus: 'VERIFIED' });
+
+    await ensureReg('biet-premier-turf-cricket-league', students[1], { mode: 'TEAM', teamName: 'MechStrikers', teamSize: 7, paymentStatus: 'VERIFIED' });
+    await ensureReg('biet-premier-turf-cricket-league', students[3], { mode: 'TEAM', teamName: 'CivilTitans', teamSize: 6, paymentStatus: 'VERIFIED' });
+
+    // Publish results & certificates for completed events so all 8 departments appear on Leaderboard & Winners
+    const ensureResultAndCert = async (
+      slug: string,
+      st: (typeof students)[number],
+      regId: number | null,
+      score: number,
+      position: number,
+      achievement: string,
+      teamName: string | null,
+      rankDelta: number,
+      certSuffix: string
+    ) => {
+      const ev = eventIdBySlug.get(slug);
+      if (!ev) return;
+
+      const existingRes = await queryOne<{ id: number }>(
+        'SELECT id FROM results WHERE event_id = $1 AND lower(usn) = lower($2)',
+        [ev.id, st.usn],
+        client
+      );
+      if (!existingRes) {
+        await execute(
+          `
+          INSERT INTO results (
+            event_id, registration_id, user_id, student_name, usn, department, team_name,
+            score, position, achievement, status, rank_delta, is_demo, submitted_by, published_by, published_at
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'PUBLISHED', $11, 1, $12, $13, NOW()::text)
+        `,
+          [
+            ev.id,
+            regId,
+            st.id,
+            st.name,
+            st.usn,
+            st.department,
+            teamName,
+            score,
+            position,
+            achievement,
+            rankDelta,
+            organizerId,
+            adminId,
+          ],
+          client
+        );
+      }
+
+      if (regId) {
+        await execute(
+          `
+          INSERT INTO certificates (
+            certificate_code, user_id, event_id, registration_id,
+            student_name, usn, department, event_title, event_date,
+            certificate_type, achievement_text, is_demo, issued_by
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 1, $12)
+          ON CONFLICT (certificate_code) DO NOTHING
+        `,
+          [
+            `CERT-2026-V4-${certSuffix}`,
+            st.id,
+            ev.id,
+            regId,
+            st.name,
+            st.usn,
+            st.department,
+            ev.title,
+            ev.eventDate,
+            position <= 3 ? 'WINNER' : 'PARTICIPATION',
+            achievement,
+            adminId,
+          ],
+          client
+        );
+      }
+    };
+
+    await ensureResultAndCert('cyberdefense-ctf-championship-2026', students[0], ctfRegs[0], 940, 1, '1st Place — CTF Champions', 'ZeroDaySquad', 2, 'CTF01');
+    await ensureResultAndCert('cyberdefense-ctf-championship-2026', students[6], ctfRegs[1], 885, 2, '2nd Place — Best Forensics Team', 'PacketBreakers', 1, 'CTF02');
+    await ensureResultAndCert('cyberdefense-ctf-championship-2026', students[4], ctfRegs[2], 820, 3, '3rd Place — Cryptography Track Winner', 'CipherCraft', 3, 'CTF03');
+    await ensureResultAndCert('cyberdefense-ctf-championship-2026', students[8], ctfRegs[3], 760, 4, 'Finalist — Web Exploitation', 'ShellMatrix', 0, 'CTF04');
+
+    await ensureResultAndCert('rhythm-frame-campus-short-film-2026', students[1], filmRegs[0], 915, 1, '1st Place — Best Short Film', 'FrameForge', 2, 'FLM01');
+    await ensureResultAndCert('rhythm-frame-campus-short-film-2026', students[2], filmRegs[1], 860, 2, '2nd Place — Best Cinematography', 'LensCraft', 1, 'FLM02');
+    await ensureResultAndCert('rhythm-frame-campus-short-film-2026', students[3], filmRegs[2], 810, 3, '3rd Place — Audience Choice Award', 'CampusCut', 2, 'FLM03');
+    await ensureResultAndCert('rhythm-frame-campus-short-film-2026', students[11], filmRegs[3], 745, 4, 'Special Jury Mention — Editing', 'CinePulse', 1, 'FLM04');
+    await ensureResultAndCert('rhythm-frame-campus-short-film-2026', students[5], filmRegs[4], 710, 5, 'Finalist — Sound Design', 'ShutterLab', 0, 'FLM05');
+
+    // Demo feedback using only base columns present in Neon feedback table
+    const feedbackSeeds = [
+      {
+        slug: 'cyberdefense-ctf-championship-2026',
+        st: students[0],
+        regId: ctfRegs[0],
+        rating: 5,
+        orgRating: 5,
+        comments: 'Challenging real-world web security and binary exploitation labs with live scoreboard updates.',
+        suggestions: 'Extend the final wave by 30 minutes next semester.',
+      },
+      {
+        slug: 'cyberdefense-ctf-championship-2026',
+        st: students[4],
+        regId: ctfRegs[2],
+        rating: 5,
+        orgRating: 4,
+        comments: 'Smooth PhonePe UPI verification and well-organized lab seating for all MCA and B.E. teams.',
+        suggestions: 'Share official writeups on the event page afterward.',
+      },
+      {
+        slug: 'rhythm-frame-campus-short-film-2026',
+        st: students[1],
+        regId: filmRegs[0],
+        rating: 5,
+        orgRating: 5,
+        comments: 'Great auditorium projection quality and thoughtful jury feedback for every student film crew.',
+        suggestions: 'Add a dedicated behind-the-scenes photography category.',
+      },
+      {
+        slug: 'rhythm-frame-campus-short-film-2026',
+        st: students[2],
+        regId: filmRegs[1],
+        rating: 4,
+        orgRating: 5,
+        comments: 'Inspiring showcase across branches — loved seeing Civil, Mechanical, and EEE crews compete creatively.',
+        suggestions: 'Publish screening time slots 48 hours before the festival.',
+      },
+    ];
+
+    for (const fb of feedbackSeeds) {
+      const ev = eventIdBySlug.get(fb.slug);
+      if (ev && fb.regId) {
+        await execute(
+          `
+          INSERT INTO feedback (
+            event_id, user_id, registration_id, rating, organization_rating, comments, suggestions, is_demo
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, 1)
+          ON CONFLICT (event_id, user_id) DO NOTHING
+        `,
+          [ev.id, fb.st.id, fb.regId, fb.rating, fb.orgRating, fb.comments, fb.suggestions],
+          client
+        );
+      }
+    }
+
+    await execute(
+      `
+      INSERT INTO app_settings (key, value) VALUES ('catalog_expansion_v4_seeded', '1')
       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
     `,
       [],

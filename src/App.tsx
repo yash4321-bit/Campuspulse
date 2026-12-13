@@ -67,7 +67,7 @@ function CampusPulseShell() {
 
   useEffect(() => {
     void loadPublicData();
-  }, [loadPublicData]);
+  }, [loadPublicData, user?.id]);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', isDark);

@@ -5,6 +5,9 @@ import type { Express, NextFunction, Request, Response } from 'express';
 import { OAuth2Client } from 'google-auth-library';
 import type { PoolClient } from 'pg';
 import {
+  ensureFeedbackModerationColumnsAvailable,
+  ensureOptionalTableAvailable,
+  ensurePaymentGatewayColumnsAvailable,
   execute,
   getDatabaseHealthState,
   getEventSeatStats,
@@ -190,8 +193,21 @@ async function fetchTeamMembersMap(registrationIds: number[]): Promise<Map<numbe
 
 export function registerRoutes(app: Express): void {
   // ── Health & Setup Status ─────────────────────────────────────────────
-  app.get('/api/health', (_req, res) => {
+  app.get('/api/health', async (_req, res) => {
     const dbState = getDatabaseHealthState();
+    let tableColumns: Record<string, string[]> | null = null;
+    try {
+      const cols = await query<{ table_name: string; column_name: string }>(
+        `SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'public' ORDER BY table_name, ordinal_position`
+      );
+      tableColumns = {};
+      for (const c of cols) {
+        if (!tableColumns[c.table_name]) tableColumns[c.table_name] = [];
+        tableColumns[c.table_name].push(c.column_name);
+      }
+    } catch {
+      tableColumns = null;
+    }
     res.json({
       ok: true,
       service: 'CampusPulse API',
@@ -199,7 +215,9 @@ export function registerRoutes(app: Express): void {
       databaseConfigured: dbState.configured,
       databaseReady: dbState.ready,
       databaseInitializing: dbState.initializing,
-      databaseError: dbState.error ? 'Database initialization failed. Check server logs.' : null,
+      databaseError: dbState.error,
+      optionalTables: dbState.optionalTables,
+      tableColumns,
     });
   });
 
@@ -670,7 +688,7 @@ export function registerRoutes(app: Express): void {
         UPDATE users
         SET name = $1, usn = $2, department = $3, semester = $4, phone = $5
         WHERE id = $6
-        RETURNING id, name, email, role, organizer_approved, google_sub, firebase_uid, avatar_url, usn, department, semester, phone, auth_provider, is_active
+        RETURNING id, name, email, role, organizer_approved, google_sub, avatar_url, usn, department, semester, phone, auth_provider, is_active
       `,
         [
           cleanName,
@@ -838,8 +856,8 @@ export function registerRoutes(app: Express): void {
           (SELECT COUNT(*)::int FROM registrations r WHERE r.event_id = e.id AND r.status IN ('APPROVED', 'CONFIRMED')) as confirmed_count,
           (SELECT COUNT(*)::int FROM seat_reservations sr WHERE sr.event_id = e.id AND sr.reservation_status = 'ACTIVE' AND sr.expiration_time > $1) as active_reservations_count,
           (SELECT COUNT(*)::int FROM registrations r WHERE r.event_id = e.id AND r.status = 'WAITLISTED') as waitlist_count,
-          (SELECT ROUND(AVG(f.rating)::numeric, 1)::float FROM feedback f WHERE f.event_id = e.id AND COALESCE(f.moderation_status, 'APPROVED') = 'APPROVED') as avg_rating,
-          (SELECT COUNT(*)::int FROM feedback f WHERE f.event_id = e.id AND COALESCE(f.moderation_status, 'APPROVED') = 'APPROVED') as feedback_count
+          (SELECT ROUND(AVG(f.rating)::numeric, 1)::float FROM feedback f WHERE f.event_id = e.id) as avg_rating,
+          (SELECT COUNT(*)::int FROM feedback f WHERE f.event_id = e.id) as feedback_count
         FROM events e
         JOIN categories c ON c.id = e.category_id
         LEFT JOIN users u ON u.id = e.organizer_id
@@ -877,6 +895,10 @@ export function registerRoutes(app: Express): void {
         return;
       }
       const nowIso = new Date().toISOString();
+      const hasFeedbackModCols = await ensureFeedbackModerationColumnsAvailable();
+      const feedbackApprovedFilter = hasFeedbackModCols
+        ? "AND COALESCE(f.moderation_status, 'APPROVED') = 'APPROVED'"
+        : '';
       const eventRow = await queryOne<{
         id: number;
         status: string;
@@ -901,8 +923,8 @@ export function registerRoutes(app: Express): void {
           (SELECT COUNT(*)::int FROM registrations r WHERE r.event_id = e.id AND r.status IN ('APPROVED', 'CONFIRMED')) as confirmed_count,
           (SELECT COUNT(*)::int FROM seat_reservations sr WHERE sr.event_id = e.id AND sr.reservation_status = 'ACTIVE' AND sr.expiration_time > $1) as active_reservations_count,
           (SELECT COUNT(*)::int FROM registrations r WHERE r.event_id = e.id AND r.status = 'WAITLISTED') as waitlist_count,
-          (SELECT ROUND(AVG(f.rating)::numeric, 1)::float FROM feedback f WHERE f.event_id = e.id AND COALESCE(f.moderation_status, 'APPROVED') = 'APPROVED') as avg_rating,
-          (SELECT COUNT(*)::int FROM feedback f WHERE f.event_id = e.id AND COALESCE(f.moderation_status, 'APPROVED') = 'APPROVED') as feedback_count
+          (SELECT ROUND(AVG(f.rating)::numeric, 1)::float FROM feedback f WHERE f.event_id = e.id ${feedbackApprovedFilter}) as avg_rating,
+          (SELECT COUNT(*)::int FROM feedback f WHERE f.event_id = e.id ${feedbackApprovedFilter}) as feedback_count
         FROM events e
         JOIN categories c ON c.id = e.category_id
         LEFT JOIN users u ON u.id = e.organizer_id
@@ -951,7 +973,8 @@ export function registerRoutes(app: Express): void {
       );
 
       const reviews = await query(
-        `
+        hasFeedbackModCols
+          ? `
         SELECT f.id, f.event_id, f.rating, f.organization_rating, f.comments, f.suggestions,
                f.created_at, f.updated_at,
                u.name as reviewer_name, u.department as reviewer_department, u.avatar_url as reviewer_avatar
@@ -960,6 +983,15 @@ export function registerRoutes(app: Express): void {
         WHERE f.event_id = $1
           AND COALESCE(f.moderation_status, 'APPROVED') = 'APPROVED'
         ORDER BY COALESCE(f.updated_at, f.created_at) DESC
+      `
+          : `
+        SELECT f.id, f.event_id, f.rating, f.organization_rating, f.comments, f.suggestions,
+               f.created_at, f.created_at as updated_at,
+               u.name as reviewer_name, u.department as reviewer_department, u.avatar_url as reviewer_avatar
+        FROM feedback f
+        JOIN users u ON u.id = f.user_id
+        WHERE f.event_id = $1
+        ORDER BY f.created_at DESC
       `,
         [eventId]
       );
@@ -992,10 +1024,21 @@ export function registerRoutes(app: Express): void {
 
         myReview =
           (await queryOne(
-            `
+            hasFeedbackModCols
+              ? `
             SELECT f.id, f.event_id, f.rating, f.organization_rating, f.comments, f.suggestions,
                    COALESCE(f.moderation_status, 'APPROVED') as moderation_status,
                    f.moderation_reason, f.created_at, f.updated_at,
+                   u.name as reviewer_name, u.department as reviewer_department, u.avatar_url as reviewer_avatar
+            FROM feedback f
+            JOIN users u ON u.id = f.user_id
+            WHERE f.event_id = $1 AND f.user_id = $2
+            LIMIT 1
+          `
+              : `
+            SELECT f.id, f.event_id, f.rating, f.organization_rating, f.comments, f.suggestions,
+                   'APPROVED'::text as moderation_status,
+                   NULL::text as moderation_reason, f.created_at, f.created_at as updated_at,
                    u.name as reviewer_name, u.department as reviewer_department, u.avatar_url as reviewer_avatar
             FROM feedback f
             JOIN users u ON u.id = f.user_id
@@ -2046,12 +2089,21 @@ export function registerRoutes(app: Express): void {
             }
           }
 
+          const hasPayGwCols = await ensurePaymentGatewayColumnsAvailable(client);
           const payment = await queryOne<Record<string, unknown> & { id: number }>(
-            `
+            hasPayGwCols
+              ? `
             INSERT INTO payments (
               payment_submission_id, registration_id, event_id, user_id, payment_method, payment_gateway, amount,
               transaction_reference, proof_filename, proof_mime, verification_status, is_demo
             ) VALUES ($1, $2, $3, $4, $5, 'MANUAL_PHONEPE_UPI', $6, $7, $8, $9, 'SUBMITTED', 0)
+            RETURNING *
+          `
+              : `
+            INSERT INTO payments (
+              payment_submission_id, registration_id, event_id, user_id, payment_method, amount,
+              transaction_reference, proof_filename, proof_mime, verification_status, is_demo
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'SUBMITTED', 0)
             RETURNING *
           `,
             [
@@ -2430,6 +2482,13 @@ export function registerRoutes(app: Express): void {
           });
           return;
         }
+        if (!(await ensureOptionalTableAvailable('payment_orders'))) {
+          res.status(503).json({
+            error:
+              'Online gateway orders require public.payment_orders in Neon. PhonePe UPI manual verification remains active.',
+          });
+          return;
+        }
 
         const registrationId = Number(req.body?.registration_id);
         if (!Number.isInteger(registrationId) || registrationId <= 0) {
@@ -2522,6 +2581,13 @@ export function registerRoutes(app: Express): void {
           res.status(400).json({ error: 'Automatic payment gateway is not enabled.' });
           return;
         }
+        if (!(await ensureOptionalTableAvailable('payment_orders'))) {
+          res.status(503).json({
+            error:
+              'Online gateway orders require public.payment_orders in Neon. PhonePe UPI manual verification remains active.',
+          });
+          return;
+        }
 
         const providerOrderId = String(req.body?.provider_order_id || '').trim();
         const providerPaymentId = String(req.body?.provider_payment_id || '').trim();
@@ -2589,26 +2655,48 @@ export function registerRoutes(app: Express): void {
             [order.registration_id],
             client
           );
-          await execute(
-            `
-            INSERT INTO payments (
-              payment_submission_id, registration_id, event_id, user_id, payment_method, payment_gateway, gateway_order_id,
-              amount, transaction_reference, verification_status, verified_at, admin_notes, is_demo
-            ) VALUES ($1, $2, $3, $4, 'UPI', $5, $6, $7, $8, 'VERIFIED', NOW()::text, 'Verified via server-side gateway check', 0)
-            ON CONFLICT DO NOTHING
-          `,
-            [
-              subId,
-              order.registration_id,
-              order.event_id,
-              order.user_id,
-              order.provider,
-              order.id,
-              order.amount,
-              serverCheck.paymentId || order.provider_order_id,
-            ],
-            client
-          );
+          const hasPayGwCols = await ensurePaymentGatewayColumnsAvailable(client);
+          if (hasPayGwCols) {
+            await execute(
+              `
+              INSERT INTO payments (
+                payment_submission_id, registration_id, event_id, user_id, payment_method, payment_gateway, gateway_order_id,
+                amount, transaction_reference, verification_status, verified_at, admin_notes, is_demo
+              ) VALUES ($1, $2, $3, $4, 'UPI', $5, $6, $7, $8, 'VERIFIED', NOW()::text, 'Verified via server-side gateway check', 0)
+              ON CONFLICT DO NOTHING
+            `,
+              [
+                subId,
+                order.registration_id,
+                order.event_id,
+                order.user_id,
+                order.provider,
+                order.id,
+                order.amount,
+                serverCheck.paymentId || order.provider_order_id,
+              ],
+              client
+            );
+          } else {
+            await execute(
+              `
+              INSERT INTO payments (
+                payment_submission_id, registration_id, event_id, user_id, payment_method,
+                amount, transaction_reference, verification_status, verified_at, admin_notes, is_demo
+              ) VALUES ($1, $2, $3, $4, 'UPI', $5, $6, 'VERIFIED', NOW()::text, 'Verified via server-side gateway check', 0)
+              ON CONFLICT DO NOTHING
+            `,
+              [
+                subId,
+                order.registration_id,
+                order.event_id,
+                order.user_id,
+                order.amount,
+                serverCheck.paymentId || order.provider_order_id,
+              ],
+              client
+            );
+          }
         });
 
         res.json({ ok: true, verified: true });
@@ -2626,6 +2714,12 @@ export function registerRoutes(app: Express): void {
       const signature = String(req.headers['x-razorpay-signature'] || '');
       if (!verifyRazorpayWebhookSignature(rawBody, signature)) {
         res.status(401).json({ error: 'Invalid Razorpay webhook signature.' });
+        return;
+      }
+      if (!(await ensureOptionalTableAvailable('payment_orders'))) {
+        res.status(503).json({
+          error: 'Online gateway orders require public.payment_orders in Neon.',
+        });
         return;
       }
 
@@ -2662,25 +2756,47 @@ export function registerRoutes(app: Express): void {
               [order.registration_id],
               client
             );
-            await execute(
-              `
-              INSERT INTO payments (
-                payment_submission_id, registration_id, event_id, user_id, payment_method, payment_gateway, gateway_order_id,
-                amount, transaction_reference, verification_status, verified_at, admin_notes, is_demo
-              ) VALUES ($1, $2, $3, $4, 'UPI', 'RAZORPAY', $5, $6, $7, 'VERIFIED', NOW()::text, 'Confirmed via authenticated Razorpay webhook', 0)
-              ON CONFLICT DO NOTHING
-            `,
-              [
-                subId,
-                order.registration_id,
-                order.event_id,
-                order.user_id,
-                order.id,
-                order.amount,
-                String(entity.id),
-              ],
-              client
-            );
+            const hasPayGwCols = await ensurePaymentGatewayColumnsAvailable(client);
+            if (hasPayGwCols) {
+              await execute(
+                `
+                INSERT INTO payments (
+                  payment_submission_id, registration_id, event_id, user_id, payment_method, payment_gateway, gateway_order_id,
+                  amount, transaction_reference, verification_status, verified_at, admin_notes, is_demo
+                ) VALUES ($1, $2, $3, $4, 'UPI', 'RAZORPAY', $5, $6, $7, 'VERIFIED', NOW()::text, 'Confirmed via authenticated Razorpay webhook', 0)
+                ON CONFLICT DO NOTHING
+              `,
+                [
+                  subId,
+                  order.registration_id,
+                  order.event_id,
+                  order.user_id,
+                  order.id,
+                  order.amount,
+                  String(entity.id),
+                ],
+                client
+              );
+            } else {
+              await execute(
+                `
+                INSERT INTO payments (
+                  payment_submission_id, registration_id, event_id, user_id, payment_method,
+                  amount, transaction_reference, verification_status, verified_at, admin_notes, is_demo
+                ) VALUES ($1, $2, $3, $4, 'UPI', $5, $6, 'VERIFIED', NOW()::text, 'Confirmed via authenticated Razorpay webhook', 0)
+                ON CONFLICT DO NOTHING
+              `,
+                [
+                  subId,
+                  order.registration_id,
+                  order.event_id,
+                  order.user_id,
+                  order.amount,
+                  String(entity.id),
+                ],
+                client
+              );
+            }
           }
         });
       }
@@ -2696,6 +2812,12 @@ export function registerRoutes(app: Express): void {
       const signature = String(req.headers['x-webhook-signature'] || '');
       if (!verifyCashfreeWebhookSignature(rawBody, timestamp, signature)) {
         res.status(401).json({ error: 'Invalid Cashfree webhook signature.' });
+        return;
+      }
+      if (!(await ensureOptionalTableAvailable('payment_orders'))) {
+        res.status(503).json({
+          error: 'Online gateway orders require public.payment_orders in Neon.',
+        });
         return;
       }
 
@@ -2736,25 +2858,47 @@ export function registerRoutes(app: Express): void {
               [order.registration_id],
               client
             );
-            await execute(
-              `
-              INSERT INTO payments (
-                payment_submission_id, registration_id, event_id, user_id, payment_method, payment_gateway, gateway_order_id,
-                amount, transaction_reference, verification_status, verified_at, admin_notes, is_demo
-              ) VALUES ($1, $2, $3, $4, 'UPI', 'CASHFREE', $5, $6, $7, 'VERIFIED', NOW()::text, 'Confirmed via authenticated Cashfree webhook', 0)
-              ON CONFLICT DO NOTHING
-            `,
-              [
-                subId,
-                order.registration_id,
-                order.event_id,
-                order.user_id,
-                order.id,
-                order.amount,
-                String(cfPaymentId || orderId),
-              ],
-              client
-            );
+            const hasPayGwCols = await ensurePaymentGatewayColumnsAvailable(client);
+            if (hasPayGwCols) {
+              await execute(
+                `
+                INSERT INTO payments (
+                  payment_submission_id, registration_id, event_id, user_id, payment_method, payment_gateway, gateway_order_id,
+                  amount, transaction_reference, verification_status, verified_at, admin_notes, is_demo
+                ) VALUES ($1, $2, $3, $4, 'UPI', 'CASHFREE', $5, $6, $7, 'VERIFIED', NOW()::text, 'Confirmed via authenticated Cashfree webhook', 0)
+                ON CONFLICT DO NOTHING
+              `,
+                [
+                  subId,
+                  order.registration_id,
+                  order.event_id,
+                  order.user_id,
+                  order.id,
+                  order.amount,
+                  String(cfPaymentId || orderId),
+                ],
+                client
+              );
+            } else {
+              await execute(
+                `
+                INSERT INTO payments (
+                  payment_submission_id, registration_id, event_id, user_id, payment_method,
+                  amount, transaction_reference, verification_status, verified_at, admin_notes, is_demo
+                ) VALUES ($1, $2, $3, $4, 'UPI', $5, $6, 'VERIFIED', NOW()::text, 'Confirmed via authenticated Cashfree webhook', 0)
+                ON CONFLICT DO NOTHING
+              `,
+                [
+                  subId,
+                  order.registration_id,
+                  order.event_id,
+                  order.user_id,
+                  order.amount,
+                  String(cfPaymentId || orderId),
+                ],
+                client
+              );
+            }
           }
         });
       }
@@ -3781,9 +3925,11 @@ export function registerRoutes(app: Express): void {
     optionalAuth,
     asyncRoute<AuthenticatedRequest>(async (req, res) => {
       const eventIdParam = req.query.eventId ? Number(req.query.eventId) : null;
+      const hasFeedbackModCols = await ensureFeedbackModerationColumnsAvailable();
 
       const eventSummaries = await query(
-        `
+        hasFeedbackModCols
+          ? `
         SELECT e.id, e.title, e.event_date, e.venue, e.status, e.event_type, e.registration_fee,
                e.image_url, c.name as category_name,
                ROUND(AVG(CASE WHEN COALESCE(f.moderation_status, 'APPROVED') = 'APPROVED' THEN f.rating END)::numeric, 1)::float as avg_rating,
@@ -3795,9 +3941,23 @@ export function registerRoutes(app: Express): void {
         GROUP BY e.id, c.name
         ORDER BY CASE WHEN e.status = 'Completed' THEN 0 ELSE 1 END, review_count DESC, e.event_date DESC
       `
+          : `
+        SELECT e.id, e.title, e.event_date, e.venue, e.status, e.event_type, e.registration_fee,
+               e.image_url, c.name as category_name,
+               ROUND(AVG(f.rating)::numeric, 1)::float as avg_rating,
+               COUNT(f.id)::int as review_count
+        FROM events e
+        JOIN categories c ON c.id = e.category_id
+        LEFT JOIN feedback f ON f.event_id = e.id
+        WHERE e.approval_status = 'APPROVED'
+        GROUP BY e.id, c.name
+        ORDER BY CASE WHEN e.status = 'Completed' THEN 0 ELSE 1 END, review_count DESC, e.event_date DESC
+      `
       );
 
-      let where = "WHERE COALESCE(f.moderation_status, 'APPROVED') = 'APPROVED' AND e.approval_status = 'APPROVED'";
+      let where = hasFeedbackModCols
+        ? "WHERE COALESCE(f.moderation_status, 'APPROVED') = 'APPROVED' AND e.approval_status = 'APPROVED'"
+        : "WHERE e.approval_status = 'APPROVED'";
       const params: unknown[] = [];
       if (eventIdParam && Number.isInteger(eventIdParam) && eventIdParam > 0) {
         params.push(eventIdParam);
@@ -3805,7 +3965,8 @@ export function registerRoutes(app: Express): void {
       }
 
       const reviews = await query(
-        `
+        hasFeedbackModCols
+          ? `
         SELECT f.id, f.event_id, f.rating, f.organization_rating, f.comments, f.suggestions,
                f.created_at, f.updated_at,
                e.title as event_title, e.event_date, e.event_type, c.name as category_name,
@@ -3816,6 +3977,18 @@ export function registerRoutes(app: Express): void {
         JOIN users u ON u.id = f.user_id
         ${where}
         ORDER BY COALESCE(f.updated_at, f.created_at) DESC
+      `
+          : `
+        SELECT f.id, f.event_id, f.rating, f.organization_rating, f.comments, f.suggestions,
+               f.created_at, f.created_at as updated_at,
+               e.title as event_title, e.event_date, e.event_type, c.name as category_name,
+               u.name as reviewer_name, u.department as reviewer_department, u.avatar_url as reviewer_avatar
+        FROM feedback f
+        JOIN events e ON e.id = f.event_id
+        JOIN categories c ON c.id = e.category_id
+        JOIN users u ON u.id = f.user_id
+        ${where}
+        ORDER BY f.created_at DESC
       `,
         params
       );
@@ -3833,11 +4006,27 @@ export function registerRoutes(app: Express): void {
 
       if (req.user) {
         eligibleEvents = await query<typeof eligibleEvents[number]>(
-          `
+          hasFeedbackModCols
+            ? `
           SELECT e.id as event_id, e.title as event_title, e.event_date,
                  f.id as existing_review_id, f.rating as existing_rating,
                  f.comments as existing_comments, f.suggestions as existing_suggestions,
                  COALESCE(f.moderation_status, 'APPROVED') as existing_moderation_status
+          FROM registrations r
+          JOIN events e ON e.id = r.event_id
+          LEFT JOIN feedback f ON f.event_id = e.id AND f.user_id = $1
+          WHERE r.user_id = $1
+            AND r.status IN ('APPROVED', 'CONFIRMED')
+            AND r.attendance_marked = 1
+            AND e.status = 'Completed'
+            AND (e.event_type = 'FREE' OR r.payment_status = 'VERIFIED')
+          ORDER BY e.event_date DESC
+        `
+            : `
+          SELECT e.id as event_id, e.title as event_title, e.event_date,
+                 f.id as existing_review_id, f.rating as existing_rating,
+                 f.comments as existing_comments, f.suggestions as existing_suggestions,
+                 CASE WHEN f.id IS NOT NULL THEN 'APPROVED' ELSE NULL END as existing_moderation_status
           FROM registrations r
           JOIN events e ON e.id = r.event_id
           LEFT JOIN feedback f ON f.event_id = e.id AND f.user_id = $1
@@ -3935,22 +4124,40 @@ export function registerRoutes(app: Express): void {
       }
 
       try {
+        const hasFeedbackModCols = await ensureFeedbackModerationColumnsAvailable();
         const inserted = await queryOne<{ id: number }>(
-          `
+          hasFeedbackModCols
+            ? `
           INSERT INTO feedback (
             event_id, user_id, registration_id, rating, organization_rating, comments, suggestions,
             moderation_status, updated_at, is_demo
           )
           VALUES ($1, $2, $3, $4, $5, $6, $7, 'APPROVED', NOW()::text, 0)
           RETURNING id
+        `
+            : `
+          INSERT INTO feedback (
+            event_id, user_id, registration_id, rating, organization_rating, comments, suggestions, is_demo
+          )
+          VALUES ($1, $2, $3, $4, $5, $6, $7, 0)
+          RETURNING id
         `,
           [eventId, req.user!.id, reg.id, rating, orgRating, comments, suggestions]
         );
 
         const created = await queryOne(
-          `
+          hasFeedbackModCols
+            ? `
           SELECT f.id, f.event_id, f.rating, f.organization_rating, f.comments, f.suggestions,
                  f.moderation_status, f.created_at, f.updated_at,
+                 u.name as reviewer_name, u.department as reviewer_department, u.avatar_url as reviewer_avatar
+          FROM feedback f
+          JOIN users u ON u.id = f.user_id
+          WHERE f.id = $1
+        `
+            : `
+          SELECT f.id, f.event_id, f.rating, f.organization_rating, f.comments, f.suggestions,
+                 'APPROVED'::text as moderation_status, f.created_at, f.created_at as updated_at,
                  u.name as reviewer_name, u.department as reviewer_department, u.avatar_url as reviewer_avatar
           FROM feedback f
           JOIN users u ON u.id = f.user_id
@@ -4007,19 +4214,35 @@ export function registerRoutes(app: Express): void {
       return;
     }
 
+    const hasFeedbackModCols = await ensureFeedbackModerationColumnsAvailable();
     await execute(
-      `
+      hasFeedbackModCols
+        ? `
       UPDATE feedback
       SET rating = $1, organization_rating = $2, comments = $3, suggestions = $4, updated_at = NOW()::text
+      WHERE id = $5 AND user_id = $6
+    `
+        : `
+      UPDATE feedback
+      SET rating = $1, organization_rating = $2, comments = $3, suggestions = $4
       WHERE id = $5 AND user_id = $6
     `,
       [rating, orgRating, comments, suggestions, existing.id, req.user!.id]
     );
 
     const updated = await queryOne(
-      `
+      hasFeedbackModCols
+        ? `
       SELECT f.id, f.event_id, f.rating, f.organization_rating, f.comments, f.suggestions,
              COALESCE(f.moderation_status, 'APPROVED') as moderation_status, f.created_at, f.updated_at,
+             u.name as reviewer_name, u.department as reviewer_department, u.avatar_url as reviewer_avatar
+      FROM feedback f
+      JOIN users u ON u.id = f.user_id
+      WHERE f.id = $1
+    `
+        : `
+      SELECT f.id, f.event_id, f.rating, f.organization_rating, f.comments, f.suggestions,
+             'APPROVED'::text as moderation_status, f.created_at, f.created_at as updated_at,
              u.name as reviewer_name, u.department as reviewer_department, u.avatar_url as reviewer_avatar
       FROM feedback f
       JOIN users u ON u.id = f.user_id
@@ -4040,13 +4263,16 @@ export function registerRoutes(app: Express): void {
         res.status(404).json({ error: 'Event not found.' });
         return;
       }
+      const hasFeedbackModCols = await ensureFeedbackModerationColumnsAvailable();
       const existing = await queryOne<{
         id: number;
         event_id: number;
         user_id: number;
         moderation_status: string;
       }>(
-        "SELECT id, event_id, user_id, COALESCE(moderation_status, 'APPROVED') as moderation_status FROM feedback WHERE event_id = $1 AND user_id = $2",
+        hasFeedbackModCols
+          ? "SELECT id, event_id, user_id, COALESCE(moderation_status, 'APPROVED') as moderation_status FROM feedback WHERE event_id = $1 AND user_id = $2"
+          : "SELECT id, event_id, user_id, 'APPROVED'::text as moderation_status FROM feedback WHERE event_id = $1 AND user_id = $2",
         [eventId, req.user!.id]
       );
 
@@ -4067,13 +4293,16 @@ export function registerRoutes(app: Express): void {
         res.status(404).json({ error: 'Event review not found.' });
         return;
       }
+      const hasFeedbackModCols = await ensureFeedbackModerationColumnsAvailable();
       const existing = await queryOne<{
         id: number;
         event_id: number;
         user_id: number;
         moderation_status: string;
       }>(
-        "SELECT id, event_id, user_id, COALESCE(moderation_status, 'APPROVED') as moderation_status FROM feedback WHERE id = $1",
+        hasFeedbackModCols
+          ? "SELECT id, event_id, user_id, COALESCE(moderation_status, 'APPROVED') as moderation_status FROM feedback WHERE id = $1"
+          : "SELECT id, event_id, user_id, 'APPROVED'::text as moderation_status FROM feedback WHERE id = $1",
         [reviewId]
       );
 
@@ -4090,10 +4319,12 @@ export function registerRoutes(app: Express): void {
     requireAuth,
     requireRole('ADMIN', 'ORGANIZER'),
     asyncRoute<AuthenticatedRequest>(async (req, res) => {
+      const hasFeedbackModCols = await ensureFeedbackModerationColumnsAvailable();
       const rows =
         req.user!.role === 'ADMIN'
           ? await query(
-              `
+              hasFeedbackModCols
+                ? `
               SELECT f.id, f.event_id, f.user_id, f.registration_id, f.rating, f.organization_rating,
                      f.comments, f.suggestions, COALESCE(f.moderation_status, 'APPROVED') as moderation_status,
                      f.moderation_reason, f.moderated_at, f.created_at, f.updated_at, f.is_demo,
@@ -4104,9 +4335,21 @@ export function registerRoutes(app: Express): void {
               JOIN users u ON u.id = f.user_id
               ORDER BY COALESCE(f.updated_at, f.created_at) DESC
             `
+                : `
+              SELECT f.id, f.event_id, f.user_id, f.registration_id, f.rating, f.organization_rating,
+                     f.comments, f.suggestions, 'APPROVED'::text as moderation_status,
+                     NULL::text as moderation_reason, NULL::text as moderated_at, f.created_at, f.created_at as updated_at, f.is_demo,
+                     e.title as event_title, e.status as event_status,
+                     u.name as student_name, u.email as student_email, u.department
+              FROM feedback f
+              JOIN events e ON e.id = f.event_id
+              JOIN users u ON u.id = f.user_id
+              ORDER BY f.created_at DESC
+            `
             )
           : await query(
-              `
+              hasFeedbackModCols
+                ? `
               SELECT f.id, f.event_id, f.user_id, f.registration_id, f.rating, f.organization_rating,
                      f.comments, f.suggestions, COALESCE(f.moderation_status, 'APPROVED') as moderation_status,
                      f.moderation_reason, f.moderated_at, f.created_at, f.updated_at, f.is_demo,
@@ -4117,16 +4360,39 @@ export function registerRoutes(app: Express): void {
               JOIN users u ON u.id = f.user_id
               WHERE e.organizer_id = $1
               ORDER BY COALESCE(f.updated_at, f.created_at) DESC
+            `
+                : `
+              SELECT f.id, f.event_id, f.user_id, f.registration_id, f.rating, f.organization_rating,
+                     f.comments, f.suggestions, 'APPROVED'::text as moderation_status,
+                     NULL::text as moderation_reason, NULL::text as moderated_at, f.created_at, f.created_at as updated_at, f.is_demo,
+                     e.title as event_title, e.status as event_status,
+                     u.name as student_name, u.department
+              FROM feedback f
+              JOIN events e ON e.id = f.event_id
+              JOIN users u ON u.id = f.user_id
+              WHERE e.organizer_id = $1
+              ORDER BY f.created_at DESC
             `,
               [req.user!.id]
             );
 
       const perEventSummary = await query(
-        `
+        hasFeedbackModCols
+          ? `
         SELECT e.id as event_id, e.title as event_title,
                ROUND(AVG(CASE WHEN COALESCE(f.moderation_status, 'APPROVED') = 'APPROVED' THEN f.rating END)::numeric, 1)::float as avg_rating,
                COUNT(CASE WHEN COALESCE(f.moderation_status, 'APPROVED') = 'APPROVED' THEN 1 END)::int as approved_count,
                COUNT(CASE WHEN COALESCE(f.moderation_status, 'APPROVED') = 'HIDDEN' THEN 1 END)::int as hidden_count
+        FROM feedback f
+        JOIN events e ON e.id = f.event_id
+        GROUP BY e.id
+        ORDER BY approved_count DESC, e.title ASC
+      `
+          : `
+        SELECT e.id as event_id, e.title as event_title,
+               ROUND(AVG(f.rating)::numeric, 1)::float as avg_rating,
+               COUNT(f.id)::int as approved_count,
+               0::int as hidden_count
         FROM feedback f
         JOIN events e ON e.id = f.event_id
         GROUP BY e.id
@@ -4143,6 +4409,12 @@ export function registerRoutes(app: Express): void {
     requireAuth,
     requireRole('ADMIN'),
     asyncRoute<AuthenticatedRequest>(async (req, res) => {
+      if (!(await ensureFeedbackModerationColumnsAvailable())) {
+        res.status(503).json({
+          error: 'Event review moderation columns are not provisioned in public.feedback.',
+        });
+        return;
+      }
       const reviewId = parseIdParam(req.params.id);
       if (!reviewId) {
         res.status(404).json({ error: 'Event review not found.' });
@@ -4234,6 +4506,18 @@ export function registerRoutes(app: Express): void {
     '/api/website-reviews',
     optionalAuth,
     asyncRoute<AuthenticatedRequest>(async (req, res) => {
+      if (!(await ensureOptionalTableAvailable('website_reviews'))) {
+        res.json({
+          summary: {
+            averageRating: 0,
+            totalApproved: 0,
+            distribution: { 5: 0, 4: 0, 3: 0, 2: 0, 1: 0 },
+          },
+          reviews: [],
+          myReview: null,
+        });
+        return;
+      }
       const summaryRow = await queryOne<{
         average_rating: number | null;
         total_approved: number;
@@ -4307,6 +4591,12 @@ export function registerRoutes(app: Express): void {
     '/api/website-reviews',
     requireAuth,
     asyncRoute<AuthenticatedRequest>(async (req, res) => {
+      if (!(await ensureOptionalTableAvailable('website_reviews'))) {
+        res.status(503).json({
+          error: 'Website reviews require public.website_reviews to be provisioned in Neon.',
+        });
+        return;
+      }
       const isGoogleVerified = Boolean(req.user!.google_sub || req.user!.auth_provider === 'google');
       if (req.user!.role !== 'STUDENT' || !isGoogleVerified) {
         res.status(403).json({
@@ -4383,6 +4673,12 @@ export function registerRoutes(app: Express): void {
     '/api/website-reviews/:id',
     requireAuth,
     asyncRoute<AuthenticatedRequest>(async (req, res) => {
+      if (!(await ensureOptionalTableAvailable('website_reviews'))) {
+        res.status(503).json({
+          error: 'Website reviews require public.website_reviews to be provisioned in Neon.',
+        });
+        return;
+      }
       const reviewId = parseIdParam(req.params.id);
       if (!reviewId) {
         res.status(404).json({ error: 'Website review not found.' });
@@ -4460,6 +4756,19 @@ export function registerRoutes(app: Express): void {
     requireAuth,
     requireRole('ADMIN'),
     asyncRoute(async (_req, res) => {
+      if (!(await ensureOptionalTableAvailable('website_reviews'))) {
+        res.json({
+          summary: {
+            averageApprovedRating: 0,
+            totalCount: 0,
+            approvedCount: 0,
+            pendingCount: 0,
+            rejectedCount: 0,
+          },
+          reviews: [],
+        });
+        return;
+      }
       const reviews = await query(
         `
         SELECT wr.*, u.name as student_name, u.email as student_email,
@@ -4506,6 +4815,12 @@ export function registerRoutes(app: Express): void {
     requireAuth,
     requireRole('ADMIN'),
     asyncRoute<AuthenticatedRequest>(async (req, res) => {
+      if (!(await ensureOptionalTableAvailable('website_reviews'))) {
+        res.status(503).json({
+          error: 'Website reviews require public.website_reviews to be provisioned in Neon.',
+        });
+        return;
+      }
       const reviewId = parseIdParam(req.params.id);
       if (!reviewId) {
         res.status(404).json({ error: 'Website review not found.' });
@@ -4571,6 +4886,12 @@ export function registerRoutes(app: Express): void {
     requireAuth,
     requireRole('ADMIN'),
     asyncRoute<AuthenticatedRequest>(async (req, res) => {
+      if (!(await ensureOptionalTableAvailable('website_reviews'))) {
+        res.status(503).json({
+          error: 'Website reviews require public.website_reviews to be provisioned in Neon.',
+        });
+        return;
+      }
       const reviewId = parseIdParam(req.params.id);
       if (!reviewId) {
         res.status(404).json({ error: 'Website review not found.' });
@@ -4705,36 +5026,45 @@ export function registerRoutes(app: Express): void {
           )
         )?.total ?? 0;
 
-      const totalEventReviews =
-        (
-          await queryOne<{ c: number }>(
-            "SELECT COUNT(*)::int as c FROM feedback WHERE COALESCE(moderation_status, 'APPROVED') = 'APPROVED'"
-          )
-        )?.c ?? 0;
-      const hiddenEventReviews =
-        (
-          await queryOne<{ c: number }>(
-            "SELECT COUNT(*)::int as c FROM feedback WHERE COALESCE(moderation_status, 'APPROVED') = 'HIDDEN'"
-          )
-        )?.c ?? 0;
-      const approvedWebsiteReviews =
-        (
-          await queryOne<{ c: number }>(
-            "SELECT COUNT(*)::int as c FROM website_reviews WHERE moderation_status = 'APPROVED'"
-          )
-        )?.c ?? 0;
-      const pendingWebsiteReviews =
-        (
-          await queryOne<{ c: number }>(
-            "SELECT COUNT(*)::int as c FROM website_reviews WHERE moderation_status = 'PENDING'"
-          )
-        )?.c ?? 0;
-      const avgWebsiteRating =
-        (
-          await queryOne<{ avg: number | null }>(
-            "SELECT ROUND(AVG(rating)::numeric, 1)::float as avg FROM website_reviews WHERE moderation_status = 'APPROVED'"
-          )
-        )?.avg ?? 0;
+      const hasFeedbackModCols = await ensureFeedbackModerationColumnsAvailable();
+      const totalEventReviews = hasFeedbackModCols
+        ? (
+            await queryOne<{ c: number }>(
+              "SELECT COUNT(*)::int as c FROM feedback WHERE COALESCE(moderation_status, 'APPROVED') = 'APPROVED'"
+            )
+          )?.c ?? 0
+        : (
+            await queryOne<{ c: number }>('SELECT COUNT(*)::int as c FROM feedback')
+          )?.c ?? 0;
+      const hiddenEventReviews = hasFeedbackModCols
+        ? (
+            await queryOne<{ c: number }>(
+              "SELECT COUNT(*)::int as c FROM feedback WHERE COALESCE(moderation_status, 'APPROVED') = 'HIDDEN'"
+            )
+          )?.c ?? 0
+        : 0;
+      const hasWebsiteReviews = await ensureOptionalTableAvailable('website_reviews');
+      const approvedWebsiteReviews = hasWebsiteReviews
+        ? (
+            await queryOne<{ c: number }>(
+              "SELECT COUNT(*)::int as c FROM website_reviews WHERE moderation_status = 'APPROVED'"
+            )
+          )?.c ?? 0
+        : 0;
+      const pendingWebsiteReviews = hasWebsiteReviews
+        ? (
+            await queryOne<{ c: number }>(
+              "SELECT COUNT(*)::int as c FROM website_reviews WHERE moderation_status = 'PENDING'"
+            )
+          )?.c ?? 0
+        : 0;
+      const avgWebsiteRating = hasWebsiteReviews
+        ? (
+            await queryOne<{ avg: number | null }>(
+              "SELECT ROUND(AVG(rating)::numeric, 1)::float as avg FROM website_reviews WHERE moderation_status = 'APPROVED'"
+            )
+          )?.avg ?? 0
+        : 0;
 
       const pendingEvents = await query(
         `
@@ -5224,7 +5554,9 @@ export function registerRoutes(app: Express): void {
     asyncRoute<AuthenticatedRequest>(async (req, res) => {
       await withTransaction(async (client) => {
         await execute('DELETE FROM payments WHERE is_demo = 1', [], client);
-        await execute('DELETE FROM website_reviews WHERE is_demo = 1', [], client);
+        if (await ensureOptionalTableAvailable('website_reviews', client)) {
+          await execute('DELETE FROM website_reviews WHERE is_demo = 1', [], client);
+        }
         await execute('DELETE FROM feedback WHERE is_demo = 1', [], client);
         await execute('DELETE FROM certificates WHERE is_demo = 1', [], client);
         await execute('DELETE FROM results WHERE is_demo = 1', [], client);

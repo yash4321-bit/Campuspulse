@@ -17,7 +17,6 @@ export interface AuthUser {
   role: UserRole;
   organizer_approved: number;
   google_sub: string | null;
-  firebase_uid?: string | null;
   avatar_url: string | null;
   usn: string | null;
   department: string | null;
@@ -79,7 +78,7 @@ export async function getUserFromToken(token: string | undefined): Promise<AuthU
   const tokenHash = hashSessionToken(token);
   const row = await queryOne<AuthUser>(
     `
-    SELECT u.id, u.name, u.email, u.role, u.organizer_approved, u.google_sub, u.firebase_uid, u.avatar_url,
+    SELECT u.id, u.name, u.email, u.role, u.organizer_approved, u.google_sub, u.avatar_url,
            u.usn, u.department, u.semester, u.phone, u.auth_provider, u.is_active
     FROM sessions s
     JOIN users u ON u.id = s.user_id
